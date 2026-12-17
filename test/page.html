@@ -1,0 +1,12 @@
+<!DOCTYPE html>
+<html><head><title>Glider test page</title>
+<style>body{font:18px -apple-system;margin:60px;max-width:640px}button,input{font:inherit;padding:8px 14px;margin:6px 0}#out{color:#b3542e;font-weight:600}</style></head>
+<body>
+<h1>Glider test page</h1>
+<p>Status: <span id="out">waiting</span></p>
+<label>Your name <input id="name" placeholder="Type your name"></label><br>
+<button onclick="greet()">Say hello</button>
+<button onclick="n++;document.getElementById('out').textContent='clicked '+n+' times'">Count clicks</button>
+<p><a href="#done" onclick="document.getElementById('out').textContent='link followed'">Finish the test</a></p>
+<script>let n=0;function greet(){document.getElementById('out').textContent='Hello, '+(document.getElementById('name').value||'nobody')+'!'}</script>
+</body></html>

@@ -1,0 +1,39 @@
+{
+  "name": "glider-cc",
+  "version": "0.1.0",
+  "description": "Talk to Claude Code and watch it use your Mac: voice, live overlay, interrupt anytime.",
+  "bin": {
+    "glider": "bin/glider.js"
+  },
+  "main": "src/mcp.js",
+  "scripts": {
+    "build": "sh scripts/build-native.sh",
+    "postinstall": "sh scripts/build-native.sh || echo 'glider: native build skipped (install Xcode Command Line Tools, then run: npm run build)'",
+    "test": "node test/smoke.js"
+  },
+  "files": [
+    "bin",
+    "src",
+    "native/*.swift",
+    "native/Info.plist",
+    "scripts",
+    "README.md",
+    "LICENSE"
+  ],
+  "os": [
+    "darwin"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "keywords": [
+    "claude",
+    "claude-code",
+    "computer-use",
+    "voice",
+    "mcp",
+    "macos",
+    "agent"
+  ],
+  "license": "MIT"
+}

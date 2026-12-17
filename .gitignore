@@ -1,0 +1,6 @@
+node_modules/
+native/build/
+.DS_Store
+*.wav
+*.log
+.env*
