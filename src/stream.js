@@ -99,6 +99,13 @@ class StreamRunner {
       const n = i + 1;
       s.queue = s.queue.then(async () => {
         if (s.failed || this.shouldStop()) { s.stopped = true; return; }
+        if (n === 1) {
+          // Background or not is decided by the keys written before "steps" (the schema puts them first).
+          const head = s.buf.slice(0, s.buf.indexOf('"steps"'));
+          const on = /"background"\s*:\s*true/.test(head);
+          const app = (head.match(/"app"\s*:\s*"([^"]+)"/) || [])[1];
+          try { await require('./mcp').setBackground(this.h, on, app); } catch (err) { s.log.push(`Could not work in the background: ${err.message}`); s.failed = true; return; }
+        }
         const prev = s.steps[n - 2];
         if (prev) {
           const { waitSettled, CHANGES_SCREEN } = require('./mcp');

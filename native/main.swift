@@ -189,12 +189,19 @@ func findApp(_ name: String) -> NSRunningApplication? {
 }
 
 var axEnabledPids = Set<pid_t>()
+/// Browsers we switched AXEnhancedUserInterface on in: switched back off when Glider sleeps or quits.
+var enhancedPids = Set<pid_t>()
+func releaseEnhanced() {
+    for pid in enhancedPids { AXUIElementSetAttributeValue(AXUIElementCreateApplication(pid), "AXEnhancedUserInterface" as CFString, kCFBooleanFalse); axEnabledPids.remove(pid) }
+    enhancedPids = []
+}
 let chromiumBrowsers: Set<String> = ["com.google.Chrome", "com.google.Chrome.beta", "com.google.Chrome.canary", "com.brave.Browser",
     "com.microsoft.edgemac", "company.thebrowser.Browser", "com.vivaldi.Vivaldi", "com.operasoftware.Opera", "org.chromium.Chromium"]
 
 func look(params: JSON) -> JSON {
     let maxEl = params["max"] as? Int ?? 250
     var target = NSWorkspace.shared.frontmostApplication
+    if inBackground() { target = bgApp() }
     if let n = params["app"] as? String, let a = findApp(n) { target = a }
     guard let app = target else { return ["error": "no frontmost app"] }
     if isProtected(app) {
@@ -226,9 +233,19 @@ func look(params: JSON) -> JSON {
         axEnabledPids.insert(app.processIdentifier)
         AXUIElementSetAttributeValue(axApp, "AXManualAccessibility" as CFString, kCFBooleanTrue)
         if chromiumBrowsers.contains(app.bundleIdentifier ?? "") {
-            AXUIElementSetAttributeValue(axApp, "AXEnhancedUserInterface" as CFString, kCFBooleanFalse)
+            // Chrome (159+) ignores AXManualAccessibility and only exposes web pages with AXEnhancedUserInterface on.
+            // It answers "not implemented" but does turn it on, after a second or two: wait for the page to appear.
+            AXUIElementSetAttributeValue(axApp, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+            enhancedPids.insert(app.processIdentifier)
+            let t0 = Date()
+            while Date().timeIntervalSince(t0) < 3 {
+                if let w = axAttr(axApp, kAXFocusedWindowAttribute), CFGetTypeID(w) == AXUIElementGetTypeID(),
+                   let web = firstWebArea(w as! AXUIElement, depth: 0), !axChildren(web).isEmpty { break }
+                usleep(150_000)
+            }
+        } else {
+            usleep(retry ? 900_000 : 350_000) // the tree is built asynchronously the first time
         }
-        usleep(retry ? 900_000 : 350_000) // the tree is built asynchronously the first time
     }
 
     var root: AXUIElement = axApp
@@ -332,7 +349,7 @@ func look(params: JSON) -> JSON {
 // Find an element in the frontmost app's focused window by its visible label, so a plan can be sent
 // in one go without first reading refs. Exact matches beat partial ones; controls beat plain text.
 func findByLabel(_ label: String, role: String?) -> (AXUIElement, CGRect, [CGRect])? {
-    guard let app = NSWorkspace.shared.frontmostApplication else { return nil }
+    guard let app = inBackground() ? bgApp() : NSWorkspace.shared.frontmostApplication else { return nil }
     let axApp = AXUIElementCreateApplication(app.processIdentifier)
     AXUIElementSetMessagingTimeout(axApp, 0.5)
     var root: AXUIElement = axApp
@@ -438,6 +455,7 @@ func focusError() -> String? {
     if isProtected(front) { return protectedError(cleanName(front?.localizedName)) + " (It is in front right now, so nothing was sent.)" }
     guard let want = expectedPid else { return nil }
     if front?.processIdentifier == want { return nil }
+    if inBackground() && bgPid == want { return nil }   // working in the background: front app doesn't matter
     return "Focus moved to \(cleanName(front?.localizedName)) (expected \(expectedName)), so nothing was sent. Use focus_app or look, then retry."
 }
 
@@ -595,8 +613,8 @@ let shifted: [Character: String] = ["!": "1", "@": "2", "#": "3", "$": "4", "%":
 @discardableResult
 /// Things Glider never types, whatever it is told (a hard floor under the model): into password fields, and
 /// payment card numbers (13–19 digits that pass the Luhn check, as localdive does).
-func typingRefusal(_ text: String) -> String? {
-    if let app = NSWorkspace.shared.frontmostApplication {
+func typingRefusal(_ text: String, checkFocus: Bool = true) -> String? {
+    if checkFocus, let app = NSWorkspace.shared.frontmostApplication {
         let ax = AXUIElementCreateApplication(app.processIdentifier)
         if let f = axAttr(ax, kAXFocusedUIElementAttribute), CFGetTypeID(f) == AXUIElementGetTypeID() {
             let el = f as! AXUIElement
@@ -1212,6 +1230,7 @@ func flagsEvent(_ flags: CGEventFlags, keycode: Int64) {
 /// (so stopping Glider never also closes your dialog or exits full screen). When Glider is idle, Esc passes through.
 func gliderOwnsEsc() -> Bool {
     let m = island.model
+    if inBackground() { return speaker.speaking }
     return speaker.speaking || m.phase == .thinking || m.phase == .working || m.phase == .confirm
 }
 
@@ -1219,7 +1238,7 @@ func gliderOwnsEsc() -> Bool {
 @discardableResult
 func userEvent(type: CGEventType, keycode: Int64) -> Bool {
     let now = Date().timeIntervalSince1970
-    if type == .keyDown { optDirty = true; optTaps = [] }
+    if type == .keyDown { optDirty = true; optTaps = []; lastUserKey = now }
     if type == .keyDown && keycode == 53 {
         if speaker.speaking { speaker.stop() }
         let waiters = escWaiters; escWaiters = []
@@ -1231,7 +1250,7 @@ func userEvent(type: CGEventType, keycode: Int64) -> Bool {
     if now - lastUserInput > 0.5 {
         lastUserInput = now
         let kind = type == .keyDown ? "key" : (type == .mouseMoved ? "mouse" : "click")
-        server.broadcast(["event": "user_input", "kind": kind])
+        server.broadcast(["event": "user_input", "kind": kind, "bg": inBackground()])
     }
     return false
 }
@@ -1248,6 +1267,10 @@ func installTap() -> Bool {
         if type == .flagsChanged {
             if event.getIntegerValueField(.eventSourceUserData) != MARKER { flagsEvent(event.flags, keycode: event.getIntegerValueField(.keyboardEventKeycode)) }
             return Unmanaged.passUnretained(event)
+        }
+        if borrowing && type == .keyDown && event.getIntegerValueField(.eventSourceUserData) != MARKER, let c = event.copy() {
+            lastUserKey = Date().timeIntervalSince1970
+            borrowedKeys.append(c); return nil   // replayed into your app when Glider gives focus back
         }
         if event.getIntegerValueField(.eventSourceUserData) != MARKER {
             if userEvent(type: type, keycode: event.getIntegerValueField(.keyboardEventKeycode)) { return nil }   // Esc for Glider
@@ -1448,6 +1471,19 @@ func handle(_ fd: Int32, _ msg: JSON) {
         screenshot(islandOnly: p["island_only"] as? Bool == true, debugRect: dr, done: reply)
 
     case "click", "double_click", "right_click":
+        if inBackground() {
+            if let e = refProblem(p) { reply(["error": e]); return }
+            // Clicking into a text field in the background just focuses it; typing then sets its value.
+            if method == "click", let r = p["ref"] as? Int, r >= 1, r <= refs.count, textRoles.contains(axString(refs[r - 1], kAXRoleAttribute) ?? ""),
+               AXUIElementSetAttributeValue(refs[r - 1], kAXFocusedAttribute as CFString, kCFBooleanTrue) == .success {
+                reply(["ok": true, "background": "accessibility"]); return
+            }
+            if method == "right_click", let app = bgApp(), let pt = refPoint(p) {
+                borrowFocus(app, action: { clickAt(pt, button: "right", count: 1) }) { ok in reply(ok ? ["ok": true, "background": "borrowed"] : ["error": "could not bring the app forward"]) }
+                return
+            }
+            bgClick(p, count: method == "double_click" ? 2 : 1, reply: reply); return
+        }
         if let e = focusError() { reply(["error": e]); return }
         if let e = refProblem(p) { reply(["error": e]); return }
         guard let pt = refPoint(p) else { reply(["error": "need a valid ref (call look again, refs go stale) or x,y"]); return }
@@ -1472,6 +1508,10 @@ func handle(_ fd: Int32, _ msg: JSON) {
         if let e = focusError() { reply(["error": e]); return }
         guard let a = refPoint(p), let bx = num(p["to_x"]), let by = num(p["to_y"]) else { reply(["error": "need a start (ref or x,y) and to_x,to_y"]); return }
         let b = CGPoint(x: bx, y: by)
+        if inBackground(), let app = bgApp() {
+            borrowFocus(app, action: { dragFrom(a, to: b) }) { ok in reply(ok ? ["ok": true, "background": "borrowed"] : ["error": "could not bring the app forward"]) }
+            return
+        }
         if let e = hitError(a) { reply(["error": e]); return }
         overlay.moveCursor(a, duration: anim)
         DispatchQueue.main.asyncAfter(deadline: .now() + anim) {
@@ -1540,16 +1580,19 @@ func handle(_ fd: Int32, _ msg: JSON) {
         reply(["ok": true])
 
     case "type":
+        if inBackground() { bgType(p, reply: reply); return }
         note("typing")
         if let e = typeText(p["text"] as? String ?? "") { reply(["error": e]) } else { reply(["ok": true]) }
 
     case "key":
         let combo = p["combo"] as? String ?? ""
         if forbiddenNormalized.contains(comboKey(combo)) { reply(["error": "\(combo) is not allowed (it quits apps, logs out or force-quits). Ask the user to do it."]); return }
+        if inBackground() { bgKey(p, reply: reply); return }
         if let e = focusError() { reply(["error": e]); return }
         if let e = pressKey(p["combo"] as? String ?? "") { reply(["error": e]) } else { reply(["ok": true]) }
 
     case "scroll":
+        if inBackground() { bgScroll(p, reply: reply); return }
         if let e = focusError() { reply(["error": e]); return }
         let pt = refPoint(p)
         if let pt = pt { overlay.moveCursor(pt, duration: anim) }
@@ -1557,7 +1600,40 @@ func handle(_ fd: Int32, _ msg: JSON) {
         reply(["ok": true])
 
     case "focus_app":
+        if p["background"] as? Bool == true { setBackgroundTarget(p, reply: reply); return }
+        bgPid = nil
         focusApp(p["name"] as? String ?? "", done: reply)
+    case "bg_target":   // {name} | {browser:true} | {off:true}
+        setBackgroundTarget(p, reply: reply)
+    case "ax_debug":   // diagnostics: roles of an app's focused window, optionally after setting an app attribute
+        guard let app = findApp(p["app"] as? String ?? "") else { reply(["error": "no such app"]); return }
+        let ax = AXUIElementCreateApplication(app.processIdentifier)
+        var setErr = 0
+        if let attr = p["set"] as? String {
+            let e = AXUIElementSetAttributeValue(ax, attr as CFString, (p["value"] as? Bool ?? true) ? kCFBooleanTrue : kCFBooleanFalse)
+            usleep(UInt32((num(p["wait"]) ?? 1.0) * 1_000_000)); setErr = Int(e.rawValue)
+        }
+        var lines: [String] = []
+        func walk(_ el: AXUIElement, _ d: Int) {
+            if lines.count > 400 || d > Int(num(p["depth"]) ?? 12) { return }
+            let kids = axChildren(el)
+            lines.append(String(repeating: " ", count: d) + (axString(el, kAXRoleAttribute) ?? "?") + " " + clip(axString(el, kAXTitleAttribute) ?? axString(el, kAXDescriptionAttribute) ?? "", 30) + " (\(kids.count))")
+            for k in kids { walk(k, d + 1) }
+        }
+        if let w = axAttr(ax, kAXFocusedWindowAttribute), CFGetTypeID(w) == AXUIElementGetTypeID() { walk(w as! AXUIElement, 0) }
+        var names: CFArray?
+        AXUIElementCopyAttributeNames(ax, &names)
+        reply(["tree": lines.joined(separator: "\n"), "set_error": setErr, "app_attrs": (names as? [String] ?? []).joined(separator: ",")])
+    case "pin":   // standing orders: keep an element to re-read later
+        reply(pinRequest(p))
+    case "pointer_info":   // what the user is pointing at ("tell me when THIS changes")
+        reply(pointerInfo())
+    case "release_ax":   // Glider is going to sleep: give Chrome back its normal mode
+        releaseEnhanced(); reply(["ok": true])
+    case "bg_state":
+        let raw = bgPid.map { Int($0) } ?? -1
+        let ra = bgPid.flatMap { NSRunningApplication(processIdentifier: $0) }
+        reply(["app": bgApp().map { cleanName($0.localizedName) } ?? "", "in_background": inBackground(), "pid": raw, "ra": ra == nil ? "nil" : (ra!.isTerminated ? "terminated" : "ok")])
 
     case "mark":
         guard let pt = refPoint(p) else { reply(["error": "need ref or x,y"]); return }
@@ -1611,6 +1687,7 @@ func handle(_ fd: Int32, _ msg: JSON) {
         dictate(p["text"] as? String ?? "", send: p["send"] as? Bool == true, done: reply)
 
     case "fingerprint":   // a cheap summary of the front app's state, to tell whether an action changed anything
+        if inBackground(), let b = bgApp() { reply(["fp": appFingerprint(b.processIdentifier)]); return }
         let fp = NSWorkspace.shared.frontmostApplication.map { a -> String in
             let ax = AXUIElementCreateApplication(a.processIdentifier)
             return pressFingerprint(ax, a.processIdentifier)
@@ -1736,9 +1813,11 @@ func handle(_ fd: Int32, _ msg: JSON) {
     case "adopt_front":   // instant commands act in whatever app you are looking at
         let front = NSWorkspace.shared.frontmostApplication
         if isProtected(front) { reply(["error": protectedError(cleanName(front?.localizedName))]); return }
+        bgPid = nil
         expect(front); reply(["ok": true, "app": cleanName(front?.localizedName), "bundle": front?.bundleIdentifier ?? ""])
 
     case "quit":
+        releaseEnhanced()
         reply(["ok": true])
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { NSApp.terminate(nil) }
 

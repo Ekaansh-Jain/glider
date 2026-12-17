@@ -68,43 +68,112 @@ const projects = {
   },
 };
 
-// ---------- Watches ----------
+// ---------- Standing orders ("when X happens, do Y") ----------
+// Claude turns the user's sentence into a small local check once; Glider then runs that check every couple of
+// seconds on this Mac, reading the app through Accessibility, with no model calls and no screenshots. Claude is
+// only called again when it fires, to do the "then" part. Nothing read while watching is stored: the last value
+// is kept in memory to notice a change, and dropped when the order ends.
+const NUM = /-?\d[\d,]*(?:\.\d+)?/;
+const firstNumber = (t) => { const m = String(t).replace(/(\d)[\s ](?=\d{3}\b)/g, '$1').match(NUM); return m ? parseFloat(m[0].replace(/,/g, '')) : null; };
+
 class Watches {
   constructor({ helper, say, onFire }) { this.h = helper; this.say = say; this.onFire = onFire; this.list = new Map(); this.n = 0; }
 
   /**
-   * app: whose window to read. until: 'appears' | 'disappears' | 'settles'. text: what to look for (case-insensitive,
-   * any of several separated by |). minutes: give up after this long (default 30, max 180).
+   * app: whose window to read (or the pinned element's app). until: appears | disappears | changes | below | above | settles.
+   * text: what to look for (several separated by |). pin: true = watch the element under the user's pointer
+   * (or {x,y} / {ref}). below/above: a number threshold for until below/above. then: what to do when it fires
+   * (Claude does it); without it Glider just tells the user. repeat: fire every time, not once. minutes: lifetime.
    */
-  add({ app, text = '', until = 'appears', what = '', minutes = 30 }) {
-    if (!app) throw new Error('watch needs the app to watch');
-    if (until !== 'settles' && !String(text).trim()) throw new Error('watch needs text to look for (or until: "settles")');
-    if (this.list.size >= 4) throw new Error('already watching 4 things; that is the limit');
+  async add({ app, text = '', until, what = '', minutes, then = '', pin, below, above, repeat = false, said = '' }) {
+    if (this.list.size >= 8) throw new Error('already keeping 8 standing orders; cancel one first');
+    let pinned = null;
+    if (pin) {
+      const r = await this.h.request('pin', typeof pin === 'object' ? pin : {});
+      if (r.error) throw new Error(r.error);
+      pinned = r; app = app || r.app;
+    }
+    if (!app) throw new Error('a standing order needs the app to watch (or pin: true to watch what the user points at)');
+    until = until || (below !== undefined ? 'below' : above !== undefined ? 'above' : pinned && !text ? 'changes' : 'appears');
+    if (['appears', 'disappears'].includes(until) && !String(text).trim()) throw new Error(`until "${until}" needs text to look for`);
+    if (until === 'below' && typeof below !== 'number') throw new Error('until "below" needs below: <number>');
+    if (until === 'above' && typeof above !== 'number') throw new Error('until "above" needs above: <number>');
     const id = ++this.n;
     const needles = String(text).toLowerCase().split('|').map((x) => x.trim()).filter(Boolean);
-    const w = { id, app, needles, until, what: what || text, ends: Date.now() + Math.min(Number(minutes) || 30, 180) * 60e3, last: null, sameSince: Date.now(), seen: false };
+    const life = Math.min(Number(minutes) || 240, 24 * 60);
+    const w = { id, app, needles, until, below, above, then: String(then || '').trim(), repeat: !!repeat, said: said || what,
+      what: what || (pinned ? `“${pinned.text.slice(0, 40)}” ${until}` : `${until} ${text}`), pin: pinned?.id, ends: Date.now() + life * 60e3,
+      last: null, sameSince: Date.now(), seen: false, armed: true, misses: 0, fired: 0 };
+    // The starting point: what it says now (so "changes" and repeat orders know what "different" means).
+    const first = await this.read(w);
+    if (first === null) throw new Error(`could not read ${app} right now`);
+    w.last = first;
+    if (this.check(w, first)) {
+      // Already true: don't fire a ghost "it happened" the moment it is set.
+      if (!w.repeat && ['appears', 'below', 'above'].includes(w.until)) { if (w.pin) this.h.request('pin', { action: 'unpin', id: w.pin }).catch(() => {}); this.list.delete(id); return { ok: false, already_true: true, now: first.slice(0, 200) }; }
+      w.armed = false;
+    }
     this.list.set(id, w);
     const tick = async () => {
       if (!this.list.has(id)) return;
-      if (Date.now() > w.ends) { this.list.delete(id); this.say(`I stopped watching for ${w.what}; it didn't happen in time.`); return; }
-      let txt = '';
-      try { const r = await this.h.request('look', { app: w.app, max: 600, keep_refs: true }); txt = String(r.tree || '').toLowerCase(); } catch { /* app closed or busy: try again */ }
-      const has = txt && w.needles.some((n) => txt.includes(n));
-      let fired = false;
-      if (w.until === 'appears') fired = has;
-      else if (w.until === 'disappears') { if (has) w.seen = true; fired = w.seen && txt && !has; }
-      else { // settles: the window stopped changing for 8 s
-        const sig = txt.replace(/\d+(\.\d+)?\s*(s|ms|%|sec|seconds)\b/g, '');
-        if (sig !== w.last) { w.last = sig; w.sameSince = Date.now(); } else fired = Date.now() - w.sameSince > 8000;
+      if (Date.now() > w.ends) { this.drop(id); this.say(`I stopped watching for ${w.what}; it didn't happen in time.`); return; }
+      const now = await this.read(w);
+      if (now === null) {
+        if (++w.misses >= 6) { this.drop(id); this.say(`I lost track of ${w.what} (${w.app} closed or the page changed), so I stopped watching.`); return; }
+      } else {
+        w.misses = 0;
+        const hit = this.check(w, now);
+        if (hit && w.armed) {
+          w.fired++;
+          const detail = this.detail(w, now);
+          if (w.repeat) { w.armed = false; } else this.drop(id);
+          this.onFire(w, detail);
+          if (!this.list.has(id)) return;
+        } else if (!hit) w.armed = true;   // repeat orders fire again only after it was false in between
+        if (w.until === 'changes' && hit) w.last = now;
       }
-      if (fired) { this.list.delete(id); this.onFire(w); return; }
-      w.timer = setTimeout(tick, 4000);
+      w.timer = setTimeout(tick, w.pin ? 2000 : 3000);
     };
     w.timer = setTimeout(tick, 1500);
-    return { ok: true, id, watching: `${w.app}: ${w.until} ${w.needles.join(' | ') || ''}`.trim() };
+    return { ok: true, id, watching: w.what, app: w.app, now: first.slice(0, 200), then: w.then || '(tell the user)', ends_in_minutes: life };
   }
-  cancel(id) { if (id === 'all') { for (const w of this.list.values()) clearTimeout(w.timer); const n = this.list.size; this.list.clear(); return { cancelled: n }; } const w = this.list.get(Number(id)); if (w) { clearTimeout(w.timer); this.list.delete(w.id); } return { cancelled: w ? 1 : 0 }; }
-  status() { return [...this.list.values()].map((w) => `#${w.id} ${w.what} (${w.app})`); }
+
+  async read(w) {
+    try {
+      if (w.pin) { const r = await this.h.request('pin', { action: 'read', id: w.pin }); return r.alive ? String(r.text || '') : null; }
+      const r = await this.h.request('look', { app: w.app, max: 600, keep_refs: true });
+      if (r.error || r.protected || r.private) return null;
+      return String(r.tree || '');
+    } catch { return null; }
+  }
+
+  check(w, text) {
+    const t = text.toLowerCase();
+    const has = w.needles.length > 0 && w.needles.some((n) => t.includes(n));
+    switch (w.until) {
+      case 'appears': return has;
+      case 'disappears': if (has) w.seen = true; return w.seen && !has;
+      case 'changes': return w.last !== null && text !== w.last;
+      case 'below': { const v = firstNumber(text); return v !== null && v < w.below; }
+      case 'above': { const v = firstNumber(text); return v !== null && v > w.above; }
+      default: { // settles: stopped changing for 8 s
+        const sig = t.replace(/\d+(\.\d+)?\s*(s|ms|%|sec|seconds)\b/g, '');
+        if (sig !== w.sig) { w.sig = sig; w.sameSince = Date.now(); return false; }
+        return Date.now() - w.sameSince > 8000;
+      }
+    }
+  }
+
+  detail(w, text) {
+    if (w.pin || ['below', 'above', 'changes'].includes(w.until)) return `it now says “${text.slice(0, 160)}”`;
+    const n = w.needles.find((x) => text.toLowerCase().includes(x));
+    return n ? `“${n}” is showing in ${w.app}` : `${w.app} ${w.until === 'disappears' ? 'no longer shows it' : 'settled'}`;
+  }
+
+  drop(id) { const w = this.list.get(Number(id)); if (!w) return 0; clearTimeout(w.timer); if (w.pin) this.h.request('pin', { action: 'unpin', id: w.pin }).catch(() => {}); this.list.delete(w.id); return 1; }
+  cancel(id) { if (id === 'all') { let n = 0; for (const k of [...this.list.keys()]) n += this.drop(k); return { cancelled: n }; } return { cancelled: this.drop(id) }; }
+  status() { return [...this.list.values()].map((w) => `#${w.id} ${w.what} (${w.app})${w.then ? ` → ${w.then}` : ''}${w.repeat ? ' [every time]' : ''}`); }
+  needsAX() { return this.list.size > 0; }
 }
 
 // ---------- Background coding workers ----------

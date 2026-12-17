@@ -51,6 +51,8 @@ const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
+        background: { type: 'boolean', description: 'Put this FIRST. Work in `app` without bringing it to the front, so the user keeps using their own app (typing and Return are fully hidden; clicks and scrolls borrow focus for under a second). Use when the user says "in the background", "while I work", "don\'t take over my screen", or for a standing order that fired. Leave out for normal requests.' },
+        app: { type: 'string', description: 'With background: the app to work in (e.g. "Google Chrome"). Default: the default browser.' },
         steps: {
           type: 'array',
           items: {
@@ -145,16 +147,27 @@ const TOOLS = [
   },
   {
     name: 'watch',
-    description: 'Tell the user when something happens on screen ("tell me when the build finishes", "let me know when the model is trained", "ping me when the deploy is green"). ' +
-      'Glider polls that app\'s window text every few seconds on this Mac, with no model calls, and says it aloud when it happens. Look once first to pick text that will appear ' +
-      '(e.g. "accuracy|Error" in a notebook, "✓ Compiled|Failed to compile", "passed|failed"). until: appears (default), disappears (e.g. a spinner or "Running"), or settles (the window stops changing). ' +
-      'Use cancel:"all" or an id to stop watching.',
+    description: 'STANDING ORDERS: "when X happens, (do Y)". Use for "tell me when…", "let me know if…", "when this changes…", "when the price drops under…", ' +
+      '"when Sam replies, read it to me", "when the build finishes, open the app", "when the upload hits 100%, post the link". ' +
+      'You set it up once; Glider checks it on this Mac every 2–3 s by reading the app (no model calls, no screenshots) for hours, while the user does other things. ' +
+      'When it fires, Glider tells the user, or, if you set then, asks you to do that (in the background). ' +
+      'HOW: if the user says "this"/"that"/"here", they are pointing: use pin:true (the element under their pointer; the request notes say what it is). ' +
+      'Otherwise give app plus text that will appear (look once first to pick exact words, several alternatives with |). ' +
+      'until: appears (default), disappears (a spinner, "Uploading"), changes (pinned element differs), below/above (a number: price, %, count; give below or above), settles. ' +
+      'repeat:true for "every time"/"whenever". Default lifetime 4 h (minutes, max 1440). cancel:"all" or an id to stop; list:true to see them. ' +
+      'If the reply says already_true, tell the user it is already the case instead.',
     inputSchema: {
       type: 'object',
       properties: {
-        app: { type: 'string' }, text: { type: 'string', description: 'Text to look for; several alternatives separated by |' },
-        until: { type: 'string', enum: ['appears', 'disappears', 'settles'] }, what: { type: 'string', description: 'Short description to say when it fires, e.g. "the build finished"' },
-        minutes: { type: 'number', description: 'Give up after (default 30, max 180)' }, cancel: { type: 'string' },
+        app: { type: 'string' },
+        pin: { description: 'true = the element under the user\'s pointer; or {ref} from your last look', anyOf: [{ type: 'boolean' }, { type: 'object' }] },
+        text: { type: 'string', description: 'Text to look for; several alternatives separated by |' },
+        until: { type: 'string', enum: ['appears', 'disappears', 'changes', 'below', 'above', 'settles'] },
+        below: { type: 'number' }, above: { type: 'number' },
+        then: { type: 'string', description: 'What to do when it fires, in plain words (you will be asked to do it then). Leave out to just tell the user.' },
+        repeat: { type: 'boolean' },
+        what: { type: 'string', description: 'Short description to say when it fires, e.g. "Sam replied", "the build finished"' },
+        minutes: { type: 'number' }, cancel: { type: 'string' }, list: { type: 'boolean' },
       },
     },
   },
@@ -310,6 +323,16 @@ async function waitSettled(h, { quiet = 200, max = 2500, poll = 60 } = {}) {
  * minute is refused too. Scrolls and plain keys are exempt ("scroll down" three times is normal).
  */
 const CHANGES_SCREEN = new Set(['focus_app', 'open_url', 'search']);
+
+/** Background mode for the act being run (set by the act call or by the streamed copy of it). */
+let bg = null;   // { app } while working in the background
+async function setBackground(h, on, app) {
+  if (!on) { if (bg) { bg = null; await h.request('bg_target', { off: true }).catch(() => {}); } return null; }
+  const r = await h.request('bg_target', app ? { name: app } : { browser: true });
+  if (r.error) throw new Error(r.error);
+  bg = { app: r.app };
+  return r;
+}
 const recentActs = [];
 function loopCheck(steps) {
   const meaningful = steps.filter((s) => !['scroll', 'key', 'autoscroll', 'move'].includes(s.do));
@@ -378,7 +401,9 @@ async function runStep(h, s) {
     // Streamed steps run inside Glider itself; act calls run here in the tools process and go through the socket.
     case 'autoscroll': if (global.__gliderCalls?.autoscroll) return global.__gliderCalls.autoscroll({ dir: s.dy < 0 || s.direction === 'up' ? -1 : 1, speed: s.speed || 'normal' });
       return require('./stream').callGlider('autoscroll', { dir: s.dy < 0 || s.direction === 'up' ? -1 : 1, speed: s.speed || 'normal' });
-    case 'focus_app': return h.request('focus_app', { name: s.name ?? s.text ?? '' });
+    case 'focus_app':
+      if (bg) return setBackground(h, true, s.name ?? s.text ?? bg.app);   // switch which app is worked in, still hidden
+      return h.request('focus_app', { name: s.name ?? s.text ?? '' });
     case 'drag': {
       let to = pick(s, ['to_x', 'to_y']);
       if (s.to_label) {
@@ -417,7 +442,7 @@ async function runStep(h, s) {
     case 'open_url': {
       const url = String(s.text || s.url || '');
       if (!/^(https?|file):\/\//i.test(url)) throw new Error('open_url needs an http(s):// or file:// URL');
-      if (s.new_tab === false) {
+      if (s.new_tab === false && !bg) {
         // Same tab: address bar, URL, Enter in the browser that is in front (or the one named).
         if (s.name) await h.request('focus_app', { name: s.name });
         await h.request('key', { combo: 'cmd+l' });
@@ -428,8 +453,10 @@ async function runStep(h, s) {
         await h.request('key', { combo: 'return' });
         return;
       }
-      const args = s.name ? ['-a', s.name, url] : [url];
+      // In the background: open it without bringing the browser forward (-g), then keep working there.
+      const args = [...(bg ? ['-g'] : []), ...(s.name ? ['-a', s.name, url] : [url])];
       await new Promise((res, rej) => execFile('/usr/bin/open', args, (e) => (e ? rej(new Error('could not open ' + url)) : res())));
+      if (bg) { await setBackground(h, true, s.name || bg.app); return; }
       if (s.name) await h.request('focus_app', { name: s.name }); // re-arm the focus guard on the browser
       return;
     }
@@ -465,6 +492,10 @@ async function callTool(name, args = {}) {
       }
       const blocked = start === 0 ? loopCheck(steps) : null;
       if (blocked) return [{ type: 'text', text: blocked }];
+      if (start === 0) {
+        try { await setBackground(h, !!args.background, args.app); }
+        catch (e) { return [{ type: 'text', text: `Could not work in the background: ${e.message}` }]; }
+      }
       const speed = speedPreset();
       const status = (r) => r && r.result === 'unverified' ? 'done, but nothing visibly changed (it may have missed: check before relying on it)' : 'ok';
       for (let i = start; !failed && i < steps.length; i++) {
@@ -482,7 +513,7 @@ async function callTool(name, args = {}) {
         }
       }
       noteAct(steps, failed || log.some((l) => l.includes('nothing visibly changed')));
-      const content = [{ type: 'text', text: (failed ? 'Stopped early.\n' : '') + log.join('\n') }];
+      const content = [{ type: 'text', text: (bg ? `(Worked in ${bg.app} in the background; the user's own app stayed in front.)\n` : '') + (failed ? 'Stopped early.\n' : '') + log.join('\n') }];
       if (args.look_after ?? !args.reply) {
         if (args.settle_ms !== undefined) await new Promise((r) => setTimeout(r, args.settle_ms));
         else await waitSettled(h, { quiet: speed === 'fast' ? 120 : speed === 'deliberate' ? 350 : 200, max: 2500 });
@@ -516,7 +547,7 @@ async function callTool(name, args = {}) {
     }
     case 'watch': {
       const { callGlider } = require('./stream');
-      const r = args.cancel ? await callGlider('unwatch', { id: args.cancel }) : await callGlider('watch', args);
+      const r = args.list ? await callGlider('watches', {}) : args.cancel ? await callGlider('unwatch', { id: args.cancel }) : await callGlider('watch', args);
       return [{ type: 'text', text: r.error ? `could not: ${r.error}` : JSON.stringify(r) }];
     }
     case 'code_task': {
@@ -581,4 +612,4 @@ function serve() {
   });
 }
 
-module.exports = { redact, serve, callTool, runStep, TOOLS, waitSettled, CHANGES_SCREEN };
+module.exports = { redact, serve, callTool, runStep, TOOLS, waitSettled, CHANGES_SCREEN, setBackground };

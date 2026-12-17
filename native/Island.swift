@@ -129,7 +129,9 @@ final class IslandModel: ObservableObject {
     }
 
     var busy: Bool { phase == .thinking || phase == .working }
-    var runningTasks: Int { tasks.filter { $0.state == "running" }.count }
+    var runningTasks: Int { tasks.filter { $0.state == "running" && $0.kind != "watch" }.count }
+    /// Standing orders being watched: shown as a quiet eye and a count, not as work.
+    var watching: Int { tasks.filter { $0.state == "running" && $0.kind == "watch" }.count }
     /// Ears show whenever Glider is awake or something runs in the background.
     var showEars: Bool { phase != .hidden || !tasks.isEmpty }
     var mode: Mode {
@@ -306,7 +308,14 @@ struct StatusGlyph: View {
                 .foregroundColor(accent2).contentTransition(.numericText(countsDown: true))
             case .stopped: Image(systemName: "pause.fill").font(.system(size: 9)).foregroundColor(soft)
             case .error: Image(systemName: "exclamationmark").font(.system(size: 11, weight: .bold)).foregroundColor(amber)
-            case .hidden: if m.runningTasks > 0 { Pulse(color: soft, size: 4) }
+            case .hidden:
+                if m.runningTasks > 0 { Pulse(color: soft, size: 4) }
+                else if m.watching > 0 {
+                    HStack(spacing: 1.5) {
+                        Image(systemName: "eye").font(.system(size: 8.5, weight: .semibold))
+                        if m.watching > 1 { Text("\(m.watching)").font(.system(size: 8.5, weight: .semibold, design: .rounded)) }
+                    }.foregroundColor(soft)
+                }
             }
         }
         .id(m.asking ? "asking" : "\(m.phase == .hearing ? IslandPhase.listening : m.phase)")

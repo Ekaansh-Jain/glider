@@ -12,6 +12,35 @@ glider           # start talking
 
 Runs on your own `claude` install, so it uses whatever plan or API key Claude Code already uses. No extra account, no server, zero npm dependencies.
 
+## Standing orders: an agent that waits
+
+Every voice agent forgets you the moment you stop talking. Glider can be given **standing orders**:
+
+- "When Sam replies on Slack, read it to me."
+- "When **this** drops under 40,000, tell me." (point at a price while you say it)
+- "When the build finishes, open the app and tell me if it crashed."
+- "Whenever this upload hits 100%, post the link in the group."
+
+You say it once and keep working. Claude turns the sentence into a small check once (this element, its number,
+below 40,000); then **your Mac runs that check every 2–3 seconds by reading the app through Accessibility, with no
+model calls and no screenshots**, for hours. Claude is only called again when it happens, to do the "then" part, in
+the background so your screen isn't taken over. Anything that sends, posts, buys or deletes still asks first.
+Screenshot-based agents would pay for every look, so they can't watch for hours; Glider's watching costs nothing.
+
+- **Pointing:** "this", "that", "here" mean what is under your pointer.
+- **By voice:** "what are you watching?", "stop watching". The island shows a small 👁 with the count while it waits.
+- **Nothing is stored:** the last value is kept in memory to notice a change, and dropped when the order ends.
+  Orders last 4 hours by default (up to 24) and end when Glider quits.
+
+## Background mode: it works next to you, not instead of you
+
+Say "…in the background" or "…while I work" (and standing orders always do this): Glider works in another app
+without bringing it to the front. Typing into fields and pressing Return happen fully hidden through Accessibility
+and events sent straight to that app. Clicks and scrolls in web pages need the app to be active for a moment, so
+Glider waits for a pause in your typing, borrows focus for under a second, then puts your app and your pointer back;
+keys you press meanwhile are held and replayed into your app. Native buttons are pressed with nothing moving at all.
+Your clicks during background work are yours: they don't stop the task, and Esc goes to your app.
+
 ## What it does
 
 - **Voice in, English or Hindi.** Apple's speech recognition with its own end-of-sentence detection: about 1s of silence, longer after words like "the", "to" or "aur" so a pause mid-sentence doesn't cut you off. `--lang hi` listens in Hindi (Hinglish works too). Claude is told the text is speech-to-text and to work out what you meant; a sentence split in two is merged. Filler ("um", "so like") and stray single words from the room are ignored.
@@ -45,6 +74,7 @@ Runs on your own `claude` install, so it uses whatever plan or API key Claude Co
 | `glider start` | Start the background Glider again after quitting |
 | `glider speak on\|off` · `glider popups on\|off` · `glider duck on\|off` | Spoken replies, result pop-outs, lowering media (also in the settings window: the gear in the notch) |
 | `glider type` | Same, but typed |
+| `glider say "when this drops under 40000, tell me"` | Send a request to the running Glider as if you said it |
 | `glider run "open Safari and find the weather in Paris"` | One task, then exit |
 | `glider doctor` | Show permission status |
 | `glider mcp` | Run as an MCP server only |
@@ -134,8 +164,8 @@ python3 -I <glider>/scripts/convert-hf-whisper.py . mel_filters.npz apex-f16.bin
   background Claude Code session in your project; when the edit is done it reloads and checks. Register the folders
   it may edit first: `glider projects add ~/code/myapp`. Coding tasks can read and edit files there and nothing else;
   allow more with e.g. `glider projects allow "Bash(npm test:*)"`.
-- **"Tell me when the build finishes."** Glider watches that window's text on your Mac (no model calls, nothing
-  saved) and says it out loud when it happens. Works for builds, tests, notebooks, deploys, uploads.
+- **"Tell me when the build finishes."** A standing order (see above): Glider watches that window on your Mac (no
+  model calls, nothing saved) and tells you, or does the next step, when it happens.
 - **Routines.** Do something once, then say "remember this as standup". Saying "standup" replays it in a fraction of
   a second with no model. `glider routines` lists them.
 - **It learns.** When you correct how it did something ("no, always in a new window"), it remembers that

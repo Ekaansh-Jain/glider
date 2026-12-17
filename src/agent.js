@@ -10,6 +10,10 @@ const SYSTEM = `You are Glider: you operate the user's Mac in real time for them
 
 Their words come from speech-to-text, so expect recognition mistakes, missing words and sentences split in two ("girl" may be "grid", "organizing" may be "organize"). Work out what they most likely meant from context (the screen, the last request) and act on it.
 
+STANDING ORDERS. A request that starts with "when", "whenever", "as soon as", "once … then", "if … then", "tell me when", "let me know" is about the FUTURE: never do the action now, even if it looks possible; set up the watch with then: <the action> and say what you're watching for. When the user asks to be told or to have something done WHEN something happens later ("tell me when", "let me know if", "when X, do Y", "whenever", "ping me once", "keep an eye on"), don't wait yourself and don't poll: set it up once with the watch tool and reply in one short sentence (e.g. "Watching it. I'll tell you when it drops under 40,000."). "this"/"that"/"here" means what they are pointing at: watch with pin:true (the request notes say what is under the pointer). "what are you watching" → watch list:true; "stop watching (X)" → watch cancel.
+
+BACKGROUND. When the user asks for something "in the background", "while I work", "without taking over my screen", or a standing order fires while they are busy: use act with background:true and app:"<the app>". Their own app stays in front; look reads the background app. Don't say you can't see it: look works on it.
+
 UNDERSTAND FIRST, then act or ask. The user is talking, not typing a precise command:
 - Before acting, form ONE reading of what they want, built from the whole conversation so far, the screen, and what you did last, not from this message alone. Their speech arrives in pieces: a short message that is not a full command on its own (a noun phrase like "toys on Amazon", "the blue one", "in Hindi", "on the left", "for tomorrow") almost always finishes or adjusts the previous request: redo that request with it folded in, in the same app or site.
 - If that reading is clear, do it at once and say what you did.
@@ -131,6 +135,7 @@ function speakable(text) {
 const STOP_WORDS = /^(?:(?:ok(?:ay)?|no|hey|please|glider)[,!. ]+)?(stop|cancel|wait|hold on|hang on|pause|never ?mind|forget it|leave it|ruko|bas|rehne do|chhodo)(?: (it|that|this|now|please|everything|it all|for now|a sec(?:ond)?))*[.!]*$/i;
 
 // Requests that are about what's on screen ("click the first one", "what does this say", "open that link").
+const ORDER = /^(?:(?:ok(?:ay)?|hey|glider|please|and|also|now)[,\s]+)*(?:when(?:ever)?(?! (?:is|are|was|were|did|do|does|will|would|should|can|could)\b)|as soon as|once (?!more\b|again\b)|the moment|if\b.*\bthen\b|(?:tell me|let me know|notify me|ping me|alert me|remind me|warn me) (?:when|if|once|as soon as|the moment|whenever)|keep an eye|watch (?:this|that|for|the)|jab|jaise hi)/i;
 const REFERS_TO_SCREEN = /\b(this|that|these|those|it|here|there|first|second|third|last|top|bottom|left|right|button|link|tab|field|box|menu|click|select|press|tap|choose|pick|read|see|says?|shown?|screen|page|window|profile|option|result|video|item|reply|email|message|error|one)\b/i;
 
 // ---- Fallback model when Claude's usage runs out ----
@@ -305,6 +310,8 @@ class Agent {
     const t = this.turn;
     if (!t) return;
     this.lastTurnAt = Date.now();
+    // Background work ends with the task: the next request is about the app in front again.
+    this.h.request('bg_target', { off: true }).catch(() => {});
     this.turn = null;
     if (!t.interrupted && m) {
       let reply = speakable(t.lastText || m.result || '');
@@ -479,7 +486,10 @@ class Agent {
     // Always-fresh screen (our take on Skydive's live view): every request about the screen goes out with an
     // up-to-date read of the front window, so Claude can act at once instead of spending a turn on "Looking".
     const wantsScreen = REFERS_TO_SCREEN.test(said) || said.split(/\s+/).length <= 6;
-    Promise.all([this.screenContext(), wantsScreen ? this.freshScreen() : Promise.resolve('')]).then(([screen, peek]) => {
+    // "this", "that", "here": what is under the user's pointer right now (they may be pointing at it).
+    const pointing = /\b(this|that|these|those|here|ye|yeh|yahan|isko|isse|is)\b/i.test(said)
+      ? Promise.race([this.h.request('pointer_info').catch(() => null), new Promise((r) => setTimeout(() => r(null), 200))]) : Promise.resolve(null);
+    Promise.all([this.screenContext(), wantsScreen ? this.freshScreen() : Promise.resolve(''), pointing]).then(([screen, peek, ptr]) => {
       if (this.turn !== t || !this.proc) return;
       if (t.aborted) { this.turn = null; this.flush(); return; }
       if (t.interrupted) {
@@ -492,7 +502,10 @@ class Agent {
       const prev = this.prevSaid && Date.now() - this.prevSaid.at < 6000 && !/^\((continuing|said while)/.test(said)
         ? `[Their previous request, ${Math.round((Date.now() - this.prevSaid.at) / 1000)} s ago, was: "${this.prevSaid.text}". If this message only completes or adjusts it, it is the same request: redo it with both parts combined.]` : '';
       this.prevSaid = { text: said.replace(/^\([^)]*\) /, ''), at: Date.now() };
-      const notes = [prev, media, done.length ? `[Since your last reply I also did, with quick commands: ${done.join('; ')}]` : '', screen,
+      const order = ORDER.test(said.replace(/^\([^)]*\) /, '')) ? '[This is a STANDING ORDER about something that has not happened yet: set it up with the watch tool (then: the action), do NOT do the action now. Look at the app first if you need exact words or the element to pin.]' : '';
+      const under = ptr && !ptr.none && ptr.text
+        ? `[Under the user's pointer right now: ${ptr.role} “${require('./mcp').redact(ptr.text).slice(0, 120)}” in ${ptr.app} @${ptr.x},${ptr.y}. If they said "this"/"that"/"here", this is most likely it.]` : '';
+      const notes = [order, prev, under, media, done.length ? `[Since your last reply I also did, with quick commands: ${done.join('; ')}]` : '', screen,
         peek ? `[Front window, read just now (its [n] refs are valid: act on them directly, no need to look first):\n${peek}]` : ''].filter(Boolean).join('\n');
       this.send(said, notes);
     });
