@@ -126,6 +126,37 @@ function install(on) {
   console.log('Glider now runs in the background and starts at login. Double-tap ⌘ (either side, or your --hotkey) to talk. Undo: glider uninstall');
 }
 
+/**
+ * After a quit: make sure nothing of Glider is left running or lying around. Only Glider's own processes are
+ * touched (the helper app, its whisper-server, Claude sessions started with Glider's tool config, Glider's tool
+ * process), never other Claude or Node work. Then stale sockets and temp files are removed.
+ */
+function sweepLeftovers() {
+  const fs = require('fs'), path = require('path'), os = require('os');
+  const dir = path.join(os.homedir(), '.glider');
+  const me = process.pid;
+  const gliderJs = path.join(__dirname, 'glider.js');
+  let killed = 0;
+  try {
+    const ps = require('child_process').execFileSync('/bin/ps', ['-axo', 'pid=,command='], { encoding: 'utf8' });
+    for (const line of ps.split('\n')) {
+      const m = line.trim().match(/^(\d+)\s+(.*)$/); if (!m) continue;
+      const pid = +m[1], cmd = m[2];
+      if (pid === me) continue;
+      const ours = cmd.includes('/Glider.app/Contents/MacOS/Glider')
+        || (cmd.includes('whisper-server') && cmd.includes(path.join(dir, 'whisper.sock')))
+        || (/\bclaude\b/.test(cmd) && /glider-mcp-\d+\.json/.test(cmd))
+        || cmd.includes(gliderJs);   // any other Glider process from this install (voice, mcp, typed sessions)
+      if (ours) { try { process.kill(pid, 'SIGTERM'); killed++; } catch {} }
+    }
+  } catch {}
+  // Sockets, recordings left by a crash, and Claude's tool config files.
+  try { for (const f of fs.readdirSync(dir)) if (/^(agent-\d+\.sock|glider\.sock|whisper\.sock)$/.test(f)) fs.rmSync(path.join(dir, f), { force: true }); } catch {}
+  try { for (const f of fs.readdirSync(path.join(dir, 'tmp'))) fs.rmSync(path.join(dir, 'tmp', f), { force: true, recursive: true }); } catch {}
+  try { for (const f of fs.readdirSync(os.tmpdir())) if (/^glider-mcp-\d+\.json$/.test(f)) fs.rmSync(path.join(os.tmpdir(), f), { force: true }); } catch {}
+  return killed;
+}
+
 async function forget() {
   const history = require('../src/history');
   const { ids, found } = history.files();
@@ -600,6 +631,10 @@ async function session({ voice, task }) {
     }
     h.request('island', { hide_bubble: true }).catch(() => {});   // you answered or moved on: the question card goes
     if (await dictation(text)) return;
+    if (/^(?:(?:ok(?:ay)?|please|hey)[,\s]+)*(?:quit|close|exit|shut down|turn off|stop running|band karo)\s+(?:the\s+)?glider(?:\s+(?:app|now|please|completely))*[.!]*$/i.test(text.trim())) {
+      console.log('👋  Closing Glider (you asked). Start it again with: glider start');
+      return cleanup();
+    }
     if (instant && !agent.busy) {
       try {
         const r = await instant.handle(text);
@@ -622,11 +657,18 @@ async function session({ voice, task }) {
     setTimeout(() => process.exit(0), 2000).unref();   // never hang on the way out
     agent.abort();
     agent.close();
-    await duck.stop();
+    autoscroll.stop();
+    try { workers.stopAll(); } catch {}
+    try { watches.stopAll?.(); } catch {}
+    await duck.stop();   // your volume back where it was
+    await h.request('sysaudio', { action: 'off' }).catch(() => {});
+    await h.request('island', { hide_bubble: true }).catch(() => {});
     await h.request('listen', { on: false }).catch(() => {});
     await h.request('island', { phase: 'hidden', resting: 'hidden' }).catch(() => {});
     await h.request('clear').catch(() => {});
     await h.request('quit').catch(() => {});   // nothing stays behind: no island, no mic
+    await new Promise((r) => setTimeout(r, 300));
+    sweepLeftovers();   // whisper-server, Claude sessions, sockets, temp files
     process.exit(0);
   };
   process.on('SIGINT', cleanup);
@@ -943,10 +985,17 @@ Free options:
         return process.exit(r.status === 0 ? 0 : 1);
       }
       case 'quit': {
-        // Close running Glider sessions the same way a triple-tap does (a clean exit, so the login item stays stopped).
+        // Ask each running Glider to close itself cleanly (volume restored, mic off; a clean exit keeps the login
+        // item stopped until you run `glider start` or log in again), then remove anything left behind.
         const dir = require('path').join(require('os').homedir(), '.glider');
-        for (const f of require('fs').readdirSync(dir)) { const m = f.match(/^agent-(\d+)\.sock$/); if (m) try { process.kill(+m[1], 'SIGTERM'); } catch {} }
-        await new Promise((r) => setTimeout(r, 1500)); const h = await connect({ launch: false }).catch(() => null); if (h) await h.request('quit').catch(() => {}); return process.exit(0); }
+        let n = 0;
+        try { for (const f of require('fs').readdirSync(dir)) { const m = f.match(/^agent-(\d+)\.sock$/); if (m) try { process.kill(+m[1], 'SIGTERM'); n++; } catch {} } } catch {}
+        await new Promise((r) => setTimeout(r, 2500));
+        const h = await connect({ launch: false }).catch(() => null); if (h) await h.request('quit').catch(() => {});
+        await new Promise((r) => setTimeout(r, 300));
+        const left = sweepLeftovers();
+        console.log(`Glider is closed${left ? ` (${left} leftover process${left === 1 ? '' : 'es'} stopped)` : ''}: nothing is running and its temporary files are gone. Start it again with: glider start`);
+        return process.exit(0); }
       case 'run': {
         const task = argv.join(' ').trim();
         if (!task) { console.log(HELP); return process.exit(1); }

@@ -41,6 +41,7 @@ Runs on your own `claude` install, so it uses whatever plan or API key Claude Co
 | | |
 |---|---|
 | `glider` | Voice mode: double-tap ⌘ to talk (and again to put it to sleep) |
+| `glider quit` | Close Glider completely: the helper, its Claude session, Whisper, sockets and temp files (also: say "quit Glider", or Quit in settings) |
 | `glider start` | Start the background Glider again after quitting |
 | `glider speak on\|off` · `glider popups on\|off` · `glider duck on\|off` | Spoken replies, result pop-outs, lowering media (also in the settings window: the gear in the notch) |
 | `glider type` | Same, but typed |
@@ -48,7 +49,6 @@ Runs on your own `claude` install, so it uses whatever plan or API key Claude Co
 | `glider doctor` | Show permission status |
 | `glider mcp` | Run as an MCP server only |
 | `glider forget` | Permanently delete any sessions saved with `--save-history` (asks first) |
-| `glider quit` | Stop the background helper |
 
 Flags: `--model haiku` (fastest), `--lang hi` (Hindi), `--quiet` (no spoken replies), `--speak` (spoken replies in `type`/`run`), `--allow "<tools>"`, `--no-takeover`, `--save-history` (keep sessions; off by default).
 

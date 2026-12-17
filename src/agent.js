@@ -519,7 +519,12 @@ class Agent {
     this.h.request('stop_speaking').catch(() => {});
   }
 
-  close() { if (this.proc) this.proc.stdin.end(); }
+  close() {
+    const p = this.proc;
+    if (!p) return;
+    try { p.stdin.end(); } catch {}
+    setTimeout(() => { try { p.kill('SIGTERM'); } catch {} }, 300).unref();   // don't leave a Claude session behind
+  }
 }
 
 const GUIDE = `
