@@ -445,6 +445,20 @@ async function session({ voice, task }) {
   };
   setImmediate(() => duck.stop());   // a previous run that ended while lowered
    // this process is the running Glider: mirror its log (see top of file)
+  // Remember what Glider last said out loud, so its own voice coming back through the mic (speakers, room echo)
+  // is never taken as your next request (airglide / localdive: drop transcripts that overlap what was spoken).
+  let lastSpoken = null;
+  { const req = h.request.bind(h); h.request = (m, p, ...r) => { if (m === 'speak' && p && p.text) lastSpoken = { text: String(p.text), at: Date.now() }; return req(m, p, ...r); }; }
+  const isOwnVoice = (text) => {
+    if (!lastSpoken) return false;
+    const words = (s) => require('../src/instant').normalize(s).split(' ').filter((w) => w.length > 1);
+    const spoken = words(lastSpoken.text), said = words(text);
+    // While it talks and a few seconds after (longer replies take longer to say).
+    if (!said.length || Date.now() - lastSpoken.at > 3000 + spoken.length * 450) return false;
+    if (require('../src/agent').STOP_WORDS.test(String(text).trim())) return false;   // "stop" always gets through
+    const hits = said.filter((w) => spoken.includes(w)).length;
+    return hits / said.length >= 0.6;
+  };
   const agent = new Agent({ helper: h, model, allow, speak, voiceLang: languages()[0], saveHistory: opts.saveHistory, guide: opts.guide, pointer: opts.pointer });
   await h.request('island', { driver: true, resting: voice ? 'listening' : 'hidden' });
   // Short, exact commands ("scroll down", "next tab", "open Safari") run locally with no model call.
@@ -624,6 +638,18 @@ async function session({ voice, task }) {
   const send = async (text, extra = '') => {
     // Speech that matches what the Mac itself just played (a video, music) is the video, not you: dropped here
     // with no model call. Nothing is guessed from the words alone, so your own sentences always get through.
+    // "Continue" after you took over: pick the paused task up from where the screen is now.
+    if (pausedTask && Date.now() - pausedTask.at < 3 * 60e3 && pausedTask.text
+        && /^(?:(?:ok(?:ay)?|now|yes|alright)[,\s]+)?(?:continue|carry on|go on|resume|keep going|go ahead|you can continue|continue karo|chalo)(?:\s+(?:now|please|it|the task))*[.!]*$/i.test(text.trim())) {
+      const t = pausedTask.text; pausedTask = null;
+      console.log(`▶️  continuing: “${t}”`);
+      agent.say(`(I took over for a moment and may have changed things; look at the screen as it is now and finish this from there, without redoing finished steps) ${t}`);
+      return;
+    }
+    if (isOwnVoice(text)) {
+      console.log(`   (that was my own voice: ignored “${text}”)`);
+      return;
+    }
     if (await isEcho(text)) {
       console.log(`   (that was the video/audio playing: ignored “${text}”)`);
       h.request('island', { phase: agent.busy ? 'working' : 'listening' }).catch(() => {});
@@ -677,6 +703,7 @@ async function session({ voice, task }) {
   h.on('close', () => { if (!closing) { console.log('helper went away; restarting'); process.exit(1); } });
   process.on('SIGTERM', cleanup);
 
+  let pausedTask = null;
   h.on('abort', () => {
     autoscroll.stop();
     if (!agent.busy || agent.turn?.interrupted) return;
@@ -687,9 +714,11 @@ async function session({ voice, task }) {
   h.on('user_input', (e) => {
     // A click means you are taking over; just moving the mouse does not.
     if (!takeover || !agent.busy || e.kind !== 'click' || agent.turn?.interrupted) return;
+    // You're driving now: Glider stops and never picks the task back up by itself. Say "continue" to resume.
+    pausedTask = { text: agent.prevSaid?.text || '', at: Date.now() };
     agent.abort();
-    agent.island({ phase: 'stopped', text: voice ? 'You took over. Speak to continue.' : 'You took over.' });
-    console.log('✋  paused: you clicked, so you are in control');
+    agent.island({ phase: 'stopped', text: voice ? 'Paused: you\'re driving. Say “continue” to pick it up.' : 'Paused: you\'re driving.' });
+    console.log('✋  paused: you clicked, so you are in control (say “continue” to resume)');
   });
 
   if (task) {

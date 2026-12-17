@@ -287,6 +287,17 @@ async function groupTabs(h, s) {
 
 const PRESSABLE = new Set(['AXButton', 'AXLink', 'AXMenuItem', 'AXMenuBarItem', 'AXCheckBox', 'AXRadioButton', 'AXTab', 'AXPopUpButton', 'AXDisclosureTriangle', 'AXMenuButton']);
 
+function hasCardNumber(text) {
+  for (const run of String(text).match(/\d[\d -]{11,}\d/g) || []) {
+    const d = run.replace(/\D/g, '');
+    if (d.length < 13 || d.length > 19) continue;
+    let sum = 0;
+    for (let i = 0; i < d.length; i++) { let x = +d[d.length - 1 - i]; if (i % 2) { x *= 2; if (x > 9) x -= 9; } sum += x; }
+    if (sum % 10 === 0) return true;
+  }
+  return false;
+}
+
 async function runStep(h, s) {
   let t = pick(s, ['ref', 'x', 'y']);
   if (s.label && s.ref === undefined && s.x === undefined) {
@@ -306,8 +317,19 @@ async function runStep(h, s) {
       if (r.error) throw new Error(r.error);
       return;
     }
-    case 'click': case 'double_click': case 'right_click': case 'move':
-      return h.request(s.do, t);
+    case 'move': return h.request(s.do, t);
+    case 'click': case 'double_click': case 'right_click': {
+      // Did the click change anything? (Freefall's issues: actions reported "ok" when nothing happened.)
+      // Compare a cheap fingerprint of the front app before and after; give it up to 0.35 s to react.
+      const fp = async () => (await h.request('fingerprint', {}).catch(() => ({}))).fp || '';
+      const before = await fp();
+      await h.request(s.do, t);
+      for (let waited = 0; waited < 350; waited += 50) {
+        await new Promise((r) => setTimeout(r, 50));
+        if ((await fp()) !== before) return { result: 'ok' };
+      }
+      return { result: 'unverified' };
+    }
     case 'press': return h.request('press', t);
     case 'type':
       // A target on a type step means "click into that field first".
@@ -328,6 +350,8 @@ async function runStep(h, s) {
       return h.request('drag', { ...t, ...to });
     }
     case 'copy':
+      // Same floor as typing: no card numbers via the clipboard either (paste would get around the type check).
+      if (hasCardNumber(String(s.text ?? ''))) throw new Error('card_number: that looks like a payment card number. Glider never enters card numbers: ask the user to.');
       return h.request('set_clipboard', { text: String(s.text ?? '') });
     case 'group_tabs': return groupTabs(h, s);
     case 'search': {
@@ -392,16 +416,21 @@ async function callTool(name, args = {}) {
       // Steps the agent already ran while Claude was still writing this call (streaming): don't repeat them.
       const pre = await require('./stream').claimStreamed(steps);
       let start = 0;
-      if (pre && pre.ran) { log.push(...pre.log); start = pre.ran; failed = pre.failed || pre.stopped; }
+      if (pre && pre.ran) {
+        log.push(...pre.log); start = pre.ran; failed = pre.failed || pre.stopped;
+        if (failed && start < steps.length) log.push(`Not run: steps ${start + 1}–${steps.length} (${steps.slice(start).map((x) => x.do).join(', ')}). Nothing after the failure was done.`);
+      }
       const speed = speedPreset();
+      const status = (r) => r && r.result === 'unverified' ? 'done, but nothing visibly changed (it may have missed: check before relying on it)' : 'ok';
       for (let i = start; !failed && i < steps.length; i++) {
         try {
           if (i > start && speed === 'deliberate') await new Promise((r) => setTimeout(r, 400));   // so you can follow along
-          await runStep(h, steps[i]);
-          log.push(`${i + 1}. ${steps[i].do} ok`);
+          const r = await runStep(h, steps[i]);
+          log.push(`${i + 1}. ${steps[i].do} ${status(r)}`);
         } catch (e) {
           log.push(`${i + 1}. ${steps[i].do} FAILED: ${e.message}`);
           failed = true;
+          if (i + 1 < steps.length) log.push(`Not run: steps ${i + 2}–${steps.length} (${steps.slice(i + 1).map((x) => x.do).join(', ')}). Nothing after the failure was done.`);
           break;
         }
       }

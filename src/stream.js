@@ -100,7 +100,10 @@ class StreamRunner {
       s.queue = s.queue.then(async () => {
         if (s.failed || this.shouldStop()) { s.stopped = true; return; }
         this.onStep(step);
-        try { await this.runStep(this.h, step); s.log.push(`${n}. ${step.do} ok`); }
+        try {
+          const r = await this.runStep(this.h, step);
+          s.log.push(`${n}. ${step.do} ${r && r.result === 'unverified' ? 'done, but nothing visibly changed (it may have missed: check before relying on it)' : 'ok'}`);
+        }
         catch (err) { s.log.push(`${n}. ${step.do} FAILED: ${err.message}`); s.failed = true; }
         s.ran = n;
       });

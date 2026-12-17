@@ -305,7 +305,7 @@ func look(params: JSON) -> JSON {
     }
     if !windowTitle.isEmpty { header += " | Window: \(windowTitle)" }
     header += "\nOther running apps: \(others.joined(separator: ", "))"
-    header += "\nScreen: \(Int(bounds.width))x\(Int(bounds.height)) points. Coordinates are screen points; [n] refs are valid until the next look."
+    header += "\nScreen: \(Int(bounds.width))x\(Int(bounds.height)) points. Coordinates are screen points; [n] refs belong to read #\(params["keep_refs"] as? Bool == true ? lookSeq : lookSeq + 1) and are valid until the next look."
     if let fe = axAttr(axApp, kAXFocusedUIElementAttribute), CFGetTypeID(fe) == AXUIElementGetTypeID() {
         let f = fe as! AXUIElement
         let role = (axString(f, kAXRoleAttribute) ?? "?").replacingOccurrences(of: "AX", with: "")
@@ -319,7 +319,7 @@ func look(params: JSON) -> JSON {
     DispatchQueue.main.async { island.model.hidden = hc }
     if lines.isEmpty { header += "\n(No accessibility elements found: this app may not expose them. Use image:true.)" }
     // A background read (a watch checking a window) must not replace the refs Claude is acting on.
-    if params["keep_refs"] as? Bool != true { refs = found }
+    if params["keep_refs"] as? Bool != true { refs = found; lookSeq += 1 }
     lastLookFrames = foundFrames
     lastLookWindow = axFrame(root)
     return ["tree": header + "\n" + lines.joined(separator: "\n"), "count": lines.count, "app": app.localizedName ?? "", "hidden": hiddenCount]
@@ -359,6 +359,22 @@ func findByLabel(_ label: String, role: String?) -> (AXUIElement, CGRect, [CGRec
     return best.map { ($0.0, $0.1, ties) }
 }
 
+/// Is a [n] ref still good to act on? Checked right before every click or press (like DeskDive / cua-driver):
+/// a ref from an older read, an element that no longer exists, a disabled one or one off screen is refused with a
+/// typed reason, so Claude looks again instead of clicking the wrong thing.
+var lookSeq = 0
+func refProblem(_ params: JSON) -> String? {
+    guard let r = params["ref"] as? Int else { return nil }
+    guard r >= 1 && r <= refs.count else { return "stale_ref: [\(r)] is not in the latest screen read (#\(lookSeq)). Look again." }
+    let el = refs[r - 1]
+    var role: CFTypeRef?
+    let err = AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &role)
+    if err == .invalidUIElement || err == .cannotComplete && role == nil { return "stale_ref: [\(r)] is gone (the screen changed since read #\(lookSeq)). Look again." }
+    if let en = axAttr(el, kAXEnabledAttribute) as? Bool, en == false { return "disabled: [\(r)] is greyed out right now. Something else must happen first (fill a field, wait for loading)." }
+    if let f = axFrame(el), f.width < 1 || f.height < 1 || !screensBounds().intersects(f) { return "not_visible: [\(r)] is off screen. Scroll to it or look again." }
+    return nil
+}
+
 func refPoint(_ params: JSON) -> CGPoint? {
     if let r = params["ref"] as? Int {
         guard r >= 1 && r <= refs.count, let f = axFrame(refs[r - 1]) else { return nil }
@@ -378,10 +394,19 @@ let protectedBundles: Set<String> = [
     "com.apple.Terminal", "com.googlecode.iterm2", "dev.warp.Warp-Stable", "com.mitchellh.ghostty",
     "net.kovidgoyal.kitty", "org.alacritty", "io.alacritty", "com.github.wez.wezterm",
     "com.anthropic.claudefordesktop", "dev.glider.helper",
+    // Touch ID / password sheets, privacy prompts, installers
+    "com.apple.LocalAuthentication.UIAgent", "com.apple.coreautha", "com.apple.CoreAuthUI", "com.apple.tccd",
+    "com.apple.Installer", "com.apple.ScreenSharing", "com.apple.dt.Xcode.Instruments",
+    // Password managers
+    "com.1password.1password", "com.agilebits.onepassword7", "com.agilebits.onepassword-osx", "com.bitwarden.desktop",
+    "com.lastpass.LastPass", "com.dashlane.Dashlane", "com.callpod.keepermac", "com.keepassxc.keepassxc", "in.sinew.Enpass-Desktop",
+    "com.nordpass.macos.NordPass", "me.proton.pass.electron",
 ]
 let protectedNames = ["system settings", "system preferences", "securityagent", "universalaccessauthwarn",
                       "usernotificationcenter", "coreservicesuiagent", "loginwindow", "keychain access", "passwords",
-                      "terminal", "iterm", "warp", "ghostty", "kitty", "alacritty", "wezterm", "claude", "glider"]
+                      "terminal", "iterm", "warp", "ghostty", "kitty", "alacritty", "wezterm", "claude", "glider",
+                      "1password", "bitwarden", "lastpass", "dashlane", "keeper", "keepassxc", "enpass", "nordpass", "proton pass",
+                      "installer", "coreautha", "localauthentication"]
 
 func isProtected(_ app: NSRunningApplication?) -> Bool {
     guard let app = app else { return false }
@@ -564,7 +589,36 @@ let shifted: [Character: String] = ["!": "1", "@": "2", "#": "3", "$": "4", "%":
 // character is on a US keyboard, and the character itself attached so other layouts and emoji still work.
 // Some apps (Chrome) ignore events that only carry a unicode string.
 @discardableResult
+/// Things Glider never types, whatever it is told (a hard floor under the model): into password fields, and
+/// payment card numbers (13–19 digits that pass the Luhn check, as localdive does).
+func typingRefusal(_ text: String) -> String? {
+    if let app = NSWorkspace.shared.frontmostApplication {
+        let ax = AXUIElementCreateApplication(app.processIdentifier)
+        if let f = axAttr(ax, kAXFocusedUIElementAttribute), CFGetTypeID(f) == AXUIElementGetTypeID() {
+            let el = f as! AXUIElement
+            if axString(el, kAXRoleAttribute) == "AXSecureTextField" || axString(el, kAXSubroleAttribute) == "AXSecureTextField" {
+                return "password_field: the focused field is a password field. Glider never types passwords: hand it to the user (\"please type your password\")."
+            }
+        }
+    }
+    var digits: [Int] = []
+    func luhn(_ d: [Int]) -> Bool {
+        guard (13...19).contains(d.count) else { return false }
+        var sum = 0
+        for (i, x) in d.reversed().enumerated() { if i % 2 == 1 { let y = x * 2; sum += y > 9 ? y - 9 : y } else { sum += x } }
+        return sum % 10 == 0
+    }
+    // Runs of digits, allowing the spaces or dashes people put in card numbers.
+    for ch in text + "x" {
+        if let v = ch.wholeNumberValue { digits.append(v) }
+        else if ch == " " || ch == "-" { continue }
+        else { if luhn(digits) { return "card_number: that looks like a payment card number. Glider never types card numbers: ask the user to enter it." }; digits = [] }
+    }
+    return nil
+}
+
 func typeText(_ text: String) -> String? {
+    if let r = typingRefusal(text) { return r }
     for ch in text {
         if let e = focusError() { return e }
         if ch == "\n" || ch == "\r" { usleep(120_000); _ = pressKey("return"); continue }
@@ -1150,21 +1204,32 @@ func flagsEvent(_ flags: CGEventFlags, keycode: Int64) {
     }
 }
 
-func userEvent(type: CGEventType, keycode: Int64) {
+/// Is Glider doing something you'd stop with Esc? Then Esc belongs to Glider and is kept from the app in front
+/// (so stopping Glider never also closes your dialog or exits full screen). When Glider is idle, Esc passes through.
+func gliderOwnsEsc() -> Bool {
+    let m = island.model
+    return speaker.speaking || m.phase == .thinking || m.phase == .working || m.phase == .confirm
+}
+
+/// Returns true when the event should be swallowed.
+@discardableResult
+func userEvent(type: CGEventType, keycode: Int64) -> Bool {
     let now = Date().timeIntervalSince1970
     if type == .keyDown { optDirty = true; optTaps = [] }
     if type == .keyDown && keycode == 53 {
         if speaker.speaking { speaker.stop() }
         let waiters = escWaiters; escWaiters = []
         for w in waiters { w() }
+        let owned = gliderOwnsEsc()
         if now - lastEsc < 1.0 { lastEsc = 0; server.broadcast(["event": "abort"]) } else { lastEsc = now }
-        return
+        return owned
     }
     if now - lastUserInput > 0.5 {
         lastUserInput = now
         let kind = type == .keyDown ? "key" : (type == .mouseMoved ? "mouse" : "click")
         server.broadcast(["event": "user_input", "kind": kind])
     }
+    return false
 }
 
 func installTap() -> Bool {
@@ -1181,12 +1246,15 @@ func installTap() -> Bool {
             return Unmanaged.passUnretained(event)
         }
         if event.getIntegerValueField(.eventSourceUserData) != MARKER {
-            userEvent(type: type, keycode: event.getIntegerValueField(.keyboardEventKeycode))
+            if userEvent(type: type, keycode: event.getIntegerValueField(.keyboardEventKeycode)) { return nil }   // Esc for Glider
         }
         return Unmanaged.passUnretained(event)
     }
-    guard let tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .listenOnly,
-                                      eventsOfInterest: mask, callback: cb, userInfo: nil) else { return false }
+    // An active tap (it can swallow Esc while Glider is busy); falls back to listen-only if macOS refuses it.
+    guard let tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
+                                      eventsOfInterest: mask, callback: cb, userInfo: nil)
+            ?? CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .listenOnly,
+                                 eventsOfInterest: mask, callback: cb, userInfo: nil) else { return false }
     gTap = tap
     let src = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
     CFRunLoopAddSource(CFRunLoopGetMain(), src, .commonModes)
@@ -1377,6 +1445,7 @@ func handle(_ fd: Int32, _ msg: JSON) {
 
     case "click", "double_click", "right_click":
         if let e = focusError() { reply(["error": e]); return }
+        if let e = refProblem(p) { reply(["error": e]); return }
         guard let pt = refPoint(p) else { reply(["error": "need a valid ref (call look again, refs go stale) or x,y"]); return }
         let button = method == "right_click" ? "right" : (p["button"] as? String ?? "left")
         let count = method == "double_click" ? 2 : (p["count"] as? Int ?? 1)
@@ -1435,6 +1504,7 @@ func handle(_ fd: Int32, _ msg: JSON) {
         attempt()
 
     case "press":
+        if let e = refProblem(p) { reply(["error": e]); return }
         guard let r = p["ref"] as? Int, r >= 1, r <= refs.count else { reply(["error": "need a valid ref"]); return }
         let el = refs[r - 1]
         var pid: pid_t = 0
@@ -1535,6 +1605,13 @@ func handle(_ fd: Int32, _ msg: JSON) {
         // The ONE exception to "never type into Claude": your own spoken words, verbatim, sent only by the glider
         // voice process (never reachable from Claude's tools), and Return only when you say "send".
         dictate(p["text"] as? String ?? "", send: p["send"] as? Bool == true, done: reply)
+
+    case "fingerprint":   // a cheap summary of the front app's state, to tell whether an action changed anything
+        let fp = NSWorkspace.shared.frontmostApplication.map { a -> String in
+            let ax = AXUIElementCreateApplication(a.processIdentifier)
+            return pressFingerprint(ax, a.processIdentifier)
+        } ?? ""
+        reply(["fp": fp])
 
     case "card_frame":   // for UI checks: where the question card is (AppKit coordinates)
         reply(card.frameJSON())

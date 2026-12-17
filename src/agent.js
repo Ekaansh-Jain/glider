@@ -40,6 +40,7 @@ Speed matters more than anything:
 - open_url opens a NEW tab by itself: never press cmd+t before it. Use new_tab:false to load a page in the current tab. Pass name (e.g. "Google Chrome") when the user named a browser; otherwise it opens their default browser.
 - Check "Keyboard focus" in look before typing; click the field first if focus is not where the text should go.
 - If a label matches several elements, Glider refuses: look and use the right [ref].
+- Step results are typed. "stale_ref" / "not_visible": the screen changed, look again before acting. "disabled": something must happen first. "done, but nothing visibly changed": the click may have missed; look before building on it, and never tell the user it worked unless you saw it. "Not run: …": those steps were NOT done.
 - Searching anything (web, YouTube, maps, shopping, GitHub…): use an act step {do:"search", text, site}; then click the result by label in the same act call if they asked to open or play it.
 - "Search X" / "find X" / "play X" with no place named means: in the app or site they are using right now (the front window, or the one you used last), if it can search. Use Google only when nothing in use fits. The same goes for every verb: "open", "add", "send", "filter", "sort" happen where they are working, not in a new place.
 - "This", "selected", "what I copied": call context first to read the selection and clipboard. To put a result somewhere, use act copy then key cmd+v.
@@ -226,6 +227,12 @@ class Agent {
       if (this.proc === proc) this.proc = null;
       if (code && stderr.trim()) this.log(`claude exited ${code}: ${stderr.trim().slice(0, 300)}`);
       if (this.turn) this.endTurn(null);
+      // Keep one Claude process ready (Altitude's trick): if this one ended unexpectedly, start the next now,
+      // so your next sentence doesn't pay the ~2 s cold start. Not when Glider is closing or switching models.
+      if (!this.closed && !this.proc && !this.respawning) {
+        this.respawning = true;
+        setTimeout(() => { this.respawning = false; if (!this.closed && !this.proc) this.start(); }, 300);
+      }
     });
     proc.on('error', (e) => { this.log(`could not start claude: ${e.message}`); this.proc = null; });
   }
@@ -520,6 +527,7 @@ class Agent {
   }
 
   close() {
+    this.closed = true;
     const p = this.proc;
     if (!p) return;
     try { p.stdin.end(); } catch {}
@@ -531,4 +539,4 @@ const GUIDE = `
 
 GUIDE MODE IS ON: you cannot click or type for the user. For every request, look, point at the next control with a short numbered label, and explain that one step in one sentence. When they say "next", continue with the following step.`;
 
-module.exports = { Agent, SYSTEM, speakable };
+module.exports = { Agent, SYSTEM, speakable, STOP_WORDS };
