@@ -475,11 +475,12 @@ async function session({ voice, task }) {
     if (speak) h.request('speak', { text, lang: languages()[0] }).catch(() => {});
   };
   const tellClaude = (text) => { if (!agent.busy) agent.say(text); else agent.idle().then(() => tellClaude(text)); };
-  const watches = new Watches({ helper: h, say: announce, onFire: (w, detail) => {
+  const watches = new Watches({ helper: h, say: announce, log: console.log, onFire: (w, detail) => {
     console.log(`👁  standing order #${w.id} fired: ${w.what} (${detail})`);
     if (!w.repeat) finished(`w${w.id}`, { id: `w${w.id}`, kind: 'watch', title: `${w.what[0].toUpperCase()}${w.what.slice(1)}`, state: 'done' });
     else pushTasks();
-    if (!w.then) { announce(`Heads up: ${w.what}: ${detail}.`); agent.noteDone(`standing order fired: ${w.what} (${w.app}): ${detail}`); return; }
+    // You asked to be told: a card you can't miss (even with pop-ups off), the chime, and speech if it's on.
+    if (!w.then) { h.request('island', { bubble: `👁 ${w.what[0].toUpperCase()}${w.what.slice(1)}.`, question: false }).catch(() => {}); announce(`Heads up: ${w.what}.`); agent.noteDone(`standing order fired: ${w.what} (${w.app}): ${detail}`); return; }
     // The "then" part: Claude does it now, in the background, because you are busy with something else.
     h.request('chime', { name: 'Glass' }).catch(() => {});
     h.request('island', { phase: 'working', text: `👁 ${w.what}: ${w.then}` }).catch(() => {});
@@ -539,7 +540,13 @@ async function session({ voice, task }) {
   global.__gliderCalls = {
     autoscroll: (a) => autoscroll.start(a),
     updates: () => agent.takeUpdates(),
-    watch: async (a) => { const r = await watches.add({ ...a, said: a.said || agent.prevSaid?.text || '' }); pushTasks(); return r; },
+    watch: async (a) => {
+      const r = await watches.add({ ...a, said: a.said || agent.prevSaid?.text || '' }); pushTasks();
+      const w = watches.list.get(r.id);
+      if (w) console.log(`👁  standing order #${w.id}: ${w.until}${w.needles.length ? ` “${w.needles.join(' | ')}”` : ''}${w.below !== undefined ? ` < ${w.below}` : ''}${w.above !== undefined ? ` > ${w.above}` : ''} in ${w.app}${w.pin ? ' (pinned)' : ''}${w.then ? ` → ${w.then}` : ''}`);
+      else if (r.already_true) console.log('👁  not set: it is already true');
+      return r;
+    },
     unwatch: (a) => { const r = watches.cancel(a.id); pushTasks(); return r; },
     watches: () => ({ orders: watches.status() }),
     // "glider say <words>": the same as saying it (for typing a request, scripts and tests).

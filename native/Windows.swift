@@ -59,6 +59,14 @@ func workArea() -> CGRect {
 
 func place(_ w: AXUIElement, _ r: CGRect) {
     if axBool(w, kAXMinimizedAttribute) { AXUIElementSetAttributeValue(w, kAXMinimizedAttribute as CFString, kCFBooleanFalse) }
+    // Chrome ignores window moves and resizes while AXEnhancedUserInterface is on (Glider turns it on to read
+    // pages): switch it off for the move, then back on (what Rectangle and Amethyst do).
+    var pid: pid_t = 0
+    AXUIElementGetPid(w, &pid)
+    let enhanced = enhancedPids.contains(pid)
+    let app = AXUIElementCreateApplication(pid)
+    if enhanced { AXUIElementSetAttributeValue(app, "AXEnhancedUserInterface" as CFString, kCFBooleanFalse) }
+    defer { if enhanced { AXUIElementSetAttributeValue(app, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue) } }
     var p = r.origin, s = r.size
     // Position, then size, then position again: some apps clamp size against the old position.
     if let pv = AXValueCreate(.cgPoint, &p) { AXUIElementSetAttributeValue(w, kAXPositionAttribute as CFString, pv) }

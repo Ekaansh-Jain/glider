@@ -155,6 +155,7 @@ const TOOLS = [
       'Otherwise give app plus text that will appear (look once first to pick exact words, several alternatives with |). ' +
       'until: appears (default), disappears (a spinner, "Uploading"), changes (pinned element differs), below/above (a number: price, %, count; give below or above), settles. ' +
       'repeat:true for "every time"/"whenever". Default lifetime 4 h (minutes, max 1440). cancel:"all" or an id to stop; list:true to see them. ' +
+      'Pick distinctive words or phrases from your look, never 1–2 letter words alone (e.g. a YouTube ad: until disappears, text "Skip|Video will play after ad|Ad ·"). ' +
       'If the reply says already_true, tell the user it is already the case instead.',
     inputSchema: {
       type: 'object',
@@ -454,6 +455,9 @@ async function runStep(h, s) {
         return;
       }
       // In the background: open it without bringing the browser forward (-g), then keep working there.
+      // No browser named: the one in front, or the one you used last, not the system default (which may be
+      // a different browser than the Chrome you just opened).
+      if (!s.name && !bg) { const hint = await h.request('browser_hint').catch(() => ({})); if (hint.name) s = { ...s, name: hint.name }; }
       const args = [...(bg ? ['-g'] : []), ...(s.name ? ['-a', s.name, url] : [url])];
       await new Promise((res, rej) => execFile('/usr/bin/open', args, (e) => (e ? rej(new Error('could not open ' + url)) : res())));
       if (bg) { await setBackground(h, true, s.name || bg.app); return; }

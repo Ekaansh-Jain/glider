@@ -343,7 +343,10 @@ func look(params: JSON) -> JSON {
     if params["keep_refs"] as? Bool != true { refs = found; lookSeq += 1 }
     lastLookFrames = foundFrames
     lastLookWindow = axFrame(root)
-    return ["tree": header + "\n" + lines.joined(separator: "\n"), "count": lines.count, "app": app.localizedName ?? "", "hidden": hiddenCount]
+    // Which page this is (for standing orders: a watched page that is no longer the one showing is "out of
+    // sight", not "changed"). Not sent to Claude.
+    let page = firstWebArea(root, depth: 0).flatMap { axAttr($0, "AXURL") }.map { ($0 as? URL)?.absoluteString ?? String(describing: $0) } ?? ""
+    return ["tree": header + "\n" + lines.joined(separator: "\n"), "count": lines.count, "app": app.localizedName ?? "", "hidden": hiddenCount, "page": page, "window": windowTitle]
 }
 
 // Find an element in the frontmost app's focused window by its visible label, so a plan can be sent
@@ -721,6 +724,44 @@ func scroll(_ p: CGPoint?, dx: Int, dy: Int) {
     post(CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: Int32(-dy), wheel2: Int32(-dx), wheel3: 0))
 }
 
+/// An app that is running with no window on screen (all closed, or minimized) shows nothing when switched to.
+/// Do what clicking its Dock icon does: un-minimize a window, or ask the app to reopen one.
+func ensureWindow(_ app: NSRunningApplication) {
+    let ax = AXUIElementCreateApplication(app.processIdentifier)
+    let wins = (axAttr(ax, kAXWindowsAttribute) as? [AXUIElement]) ?? []
+    let visible = wins.filter { (axAttr($0, kAXMinimizedAttribute) as? Bool) != true && axString($0, kAXSubroleAttribute) == "AXStandardWindow" }
+    if !visible.isEmpty { return }
+    if let m = wins.first(where: { (axAttr($0, kAXMinimizedAttribute) as? Bool) == true }) {
+        AXUIElementSetAttributeValue(m, kAXMinimizedAttribute as CFString, kCFBooleanFalse); return
+    }
+    if let bid = app.bundleIdentifier {
+        var err: NSDictionary?
+        NSAppleScript(source: "tell application id \"\(bid)\" to reopen")?.executeAndReturnError(&err)
+        usleep(300_000)
+    }
+}
+
+/// The browser to open a website in: the one in front, else the browser you used most recently (the frontmost
+/// browser window), else none (the system default).
+func browserHint() -> JSON {
+    let isBrowser: (NSRunningApplication) -> Bool = { a in
+        let b = a.bundleIdentifier ?? ""
+        return chromiumBrowsers.contains(b) || ["com.apple.Safari", "org.mozilla.firefox", "app.zen-browser.zen", "com.kagi.kagimacOS"].contains(b)
+    }
+    if let f = NSWorkspace.shared.frontmostApplication, isBrowser(f) { return ["name": cleanName(f.localizedName), "why": "front"] }
+    // All windows, front to back, every Space (the app you're in may be full screen in its own Space).
+    if let list = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] {
+        for w in list where (w[kCGWindowLayer as String] as? Int) == 0 {
+            if let b = w[kCGWindowBounds as String] as? [String: Any], let r = CGRect(dictionaryRepresentation: b as CFDictionary), r.width < 300 || r.height < 200 { continue }
+            if let pid = (w[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+               let a = NSWorkspace.shared.runningApplications.first(where: { $0.processIdentifier == pid }), isBrowser(a) {
+                return ["name": cleanName(a.localizedName), "why": "recent"]
+            }
+        }
+    }
+    return [:]
+}
+
 func focusApp(_ name: String, done: @escaping (JSON) -> Void) {
     if isProtectedName(name) || isProtected(findApp(name)) {
         // Bringing it forward is harmless (the user asked to go there); input to it stays blocked by the focus guard.
@@ -746,6 +787,7 @@ func focusApp(_ name: String, done: @escaping (JSON) -> Void) {
         let q = name.lowercased()
         if let f = front, cleanName(f.localizedName).lowercased().contains(q) || (f.bundleIdentifier ?? "").lowercased() == q {
             expect(f)
+            ensureWindow(f)
             done(["ok": true, "app": cleanName(f.localizedName)]); return
         }
         if Date().timeIntervalSince(start) > 6 {
@@ -1628,6 +1670,9 @@ func handle(_ fd: Int32, _ msg: JSON) {
         reply(pinRequest(p))
     case "pointer_info":   // what the user is pointing at ("tell me when THIS changes")
         reply(pointerInfo())
+    case "browser_hint":
+        var r = browserHint()
+        reply(r)
     case "release_ax":   // Glider is going to sleep: give Chrome back its normal mode
         releaseEnhanced(); reply(["ok": true])
     case "bg_state":

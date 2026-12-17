@@ -74,10 +74,13 @@ const projects = {
 // only called again when it fires, to do the "then" part. Nothing read while watching is stored: the last value
 // is kept in memory to notice a change, and dropped when the order ends.
 const NUM = /-?\d[\d,]*(?:\.\d+)?/;
+// Whole words only: "ad" must not match "download", "add" or "headphones".
+const esc = (x) => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const needleRe = (n) => new RegExp(`${/^\w/.test(n) ? '(?<![\\p{L}\\p{N}])' : ''}${esc(n)}${/\w$/.test(n) ? '(?![\\p{L}\\p{N}])' : ''}`, 'iu');
 const firstNumber = (t) => { const m = String(t).replace(/(\d)[\s ](?=\d{3}\b)/g, '$1').match(NUM); return m ? parseFloat(m[0].replace(/,/g, '')) : null; };
 
 class Watches {
-  constructor({ helper, say, onFire }) { this.h = helper; this.say = say; this.onFire = onFire; this.list = new Map(); this.n = 0; }
+  constructor({ helper, say, onFire, log }) { this.h = helper; this.say = say; this.onFire = onFire; this.log = log; this.list = new Map(); this.n = 0; }
 
   /**
    * app: whose window to read (or the pinned element's app). until: appears | disappears | changes | below | above | settles.
@@ -100,13 +103,16 @@ class Watches {
     if (until === 'above' && typeof above !== 'number') throw new Error('until "above" needs above: <number>');
     const id = ++this.n;
     const needles = String(text).toLowerCase().split('|').map((x) => x.trim()).filter(Boolean);
+    const res = needles.map(needleRe);
     const life = Math.min(Number(minutes) || 240, 24 * 60);
-    const w = { id, app, needles, until, below, above, then: String(then || '').trim(), repeat: !!repeat, said: said || what,
+    const w = { id, app, needles, res, until, below, above, then: String(then || '').trim(), repeat: !!repeat, said: said || what,
       what: what || (pinned ? `“${pinned.text.slice(0, 40)}” ${until}` : `${until} ${text}`), pin: pinned?.id, ends: Date.now() + life * 60e3,
       last: null, sameSince: Date.now(), seen: false, armed: true, misses: 0, fired: 0 };
     // The starting point: what it says now (so "changes" and repeat orders know what "different" means).
-    const first = await this.read(w);
-    if (first === null) throw new Error(`could not read ${app} right now`);
+    const got = await this.read(w);
+    if (!got) throw new Error(`could not read ${app} right now`);
+    const first = got.text;
+    w.page = got.page || '';   // the page it was set on: another page showing means "out of sight", not "gone"
     w.last = first;
     if (this.check(w, first)) {
       // Already true: don't fire a ghost "it happened" the moment it is set.
@@ -117,10 +123,15 @@ class Watches {
     const tick = async () => {
       if (!this.list.has(id)) return;
       if (Date.now() > w.ends) { this.drop(id); this.say(`I stopped watching for ${w.what}; it didn't happen in time.`); return; }
-      const now = await this.read(w);
-      if (now === null) {
-        if (++w.misses >= 6) { this.drop(id); this.say(`I lost track of ${w.what} (${w.app} closed or the page changed), so I stopped watching.`); return; }
+      const got = await this.read(w);
+      const hidden = got && w.page && got.page !== w.page;   // you switched tab or page: wait until it's back
+      const now = got && !hidden ? got.text : null;
+      if (hidden) { if (!w.away) { w.away = true; this.log?.(`👁  #${w.id}: its page isn't showing (other tab); waiting until it is`); } }
+      else if (now === null) {
+        // Not readable right now (the app is busy, the element was re-drawn). Give up only after ~2 minutes.
+        if (++w.misses >= (w.pin ? 60 : 40)) { this.drop(id); this.say(`I lost track of ${w.what} (${w.app} closed or the page changed), so I stopped watching.`); return; }
       } else {
+        if (w.away) { w.away = false; this.log?.(`👁  #${w.id}: its page is showing again`); }
         w.misses = 0;
         const hit = this.check(w, now);
         if (hit && w.armed) {
@@ -140,16 +151,16 @@ class Watches {
 
   async read(w) {
     try {
-      if (w.pin) { const r = await this.h.request('pin', { action: 'read', id: w.pin }); return r.alive ? String(r.text || '') : null; }
+      if (w.pin) { const r = await this.h.request('pin', { action: 'read', id: w.pin }); return r.alive ? { text: String(r.text || '') } : null; }
       const r = await this.h.request('look', { app: w.app, max: 600, keep_refs: true });
       if (r.error || r.protected || r.private) return null;
-      return String(r.tree || '');
+      return { text: String(r.tree || ''), page: String(r.page || '').replace(/#.*$/, '') };
     } catch { return null; }
   }
 
   check(w, text) {
     const t = text.toLowerCase();
-    const has = w.needles.length > 0 && w.needles.some((n) => t.includes(n));
+    const has = w.res.length > 0 && w.res.some((re) => re.test(text));
     switch (w.until) {
       case 'appears': return has;
       case 'disappears': if (has) w.seen = true; return w.seen && !has;
@@ -166,7 +177,7 @@ class Watches {
 
   detail(w, text) {
     if (w.pin || ['below', 'above', 'changes'].includes(w.until)) return `it now says “${text.slice(0, 160)}”`;
-    const n = w.needles.find((x) => text.toLowerCase().includes(x));
+    const n = w.needles.find((x, i) => w.res[i].test(text));
     return n ? `“${n}” is showing in ${w.app}` : `${w.app} ${w.until === 'disappears' ? 'no longer shows it' : 'settled'}`;
   }
 
