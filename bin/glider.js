@@ -451,13 +451,14 @@ async function session({ voice, task }) {
   { const req = h.request.bind(h); h.request = (m, p, ...r) => { if (m === 'speak' && p && p.text) lastSpoken = { text: String(p.text), at: Date.now() }; return req(m, p, ...r); }; }
   const isOwnVoice = (text) => {
     if (!lastSpoken) return false;
-    const words = (s) => require('../src/instant').normalize(s).split(' ').filter((w) => w.length > 1);
+    const SMALL = new Set(['the', 'and', 'is', 'on', 'in', 'to', 'it', 'of', 'a', 'an', 'at', 'for', 'now', 'its', 'done']);
+    const words = (s) => require('../src/instant').normalize(s).split(' ').filter((w) => w.length > 1 && !SMALL.has(w));
     const spoken = words(lastSpoken.text), said = words(text);
     // While it talks and a few seconds after (longer replies take longer to say).
     if (!said.length || Date.now() - lastSpoken.at > 3000 + spoken.length * 450) return false;
     if (require('../src/agent').STOP_WORDS.test(String(text).trim())) return false;   // "stop" always gets through
     const hits = said.filter((w) => spoken.includes(w)).length;
-    return hits / said.length >= 0.6;
+    return said.length >= 1 && hits / said.length >= 0.85;   // nearly every meaningful word must be one it just said
   };
   const agent = new Agent({ helper: h, model, allow, speak, voiceLang: languages()[0], saveHistory: opts.saveHistory, guide: opts.guide, pointer: opts.pointer });
   await h.request('island', { driver: true, resting: voice ? 'listening' : 'hidden' });
