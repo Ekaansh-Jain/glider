@@ -186,6 +186,29 @@ const WINDOW_FOLLOWUP = /^(?:no |now |and |i said |actually )*(?:on |to |at )?(?
 
 const AGAIN = /^(again|do (it|that) again|once more|one more time|repeat( that)?|phir se|fir se|dobara|ek baar aur)$/;
 
+// Right after a scroll or volume change: "a little more", "more", "a lot more", "too far", "back a bit", "less".
+const MORE = /^(?:(?:a )?(?:little|bit|tiny bit|touch|wee bit) more|(?:a )?(?:little|bit) (?:more|further)|more|keep going|further|a lot more|way more|much more|thoda aur|aur|aur thoda|zyada)$/;
+const LESS = /^(?:too (?:far|much)|(?:go )?back(?: a (?:bit|little))?|(?:a )?(?:little|bit) less|less|thoda kam|kam|wapas)$/;
+function adjust(last, n) {
+  if (!last) return null;
+  const more = MORE.test(n), less = !more && LESS.test(n);
+  if (!more && !less) return null;
+  const big = /lot|way|much|zyada/.test(n), small = /little|bit|touch|thoda/.test(n);
+  const k = big ? 2 : small ? 0.5 : 1;
+  const sc = last.steps?.length === 1 && last.steps[0].do === 'scroll' ? last.steps[0] : null;
+  if (sc) {
+    const base = last.base ?? sc.dy;   // always relative to what you first asked for, so "more, more" doesn't shrink
+    const dy = Math.round(base * (less ? -0.5 : k));
+    return { base, steps: [{ do: 'scroll', dy }], label: less ? (dy < 0 ? 'Back up a bit' : 'Back down a bit') : `Scrolled ${dy > 0 ? 'down' : 'up'} ${small ? 'a little ' : ''}more` };
+  }
+  if (last.volume) {
+    const base = last.base ?? last.volume;
+    const v = Math.round(Math.abs(base) * (less ? 0.5 : k)) * Math.sign(base) * (less ? -1 : 1);
+    return { base, volume: v, label: v > 0 ? 'Louder' : 'Quieter' };
+  }
+  return null;
+}
+
 function osa(script) {
   return new Promise((res) => execFile('/usr/bin/osascript', ['-e', script], () => res()));
 }
@@ -221,12 +244,13 @@ class Instant {
     }
     const n = normalize(text);
     let plan = AGAIN.test(n) ? this.last : match(text);
+    if (!plan && Date.now() - (this.lastAt || 0) < 15000) plan = adjust(this.last, n);
     const wm = !plan && Date.now() - Math.max(this.windowAt || 0, global.__gliderWindowAt || 0) < 45000 && n.match(WINDOW_FOLLOWUP);
     if (wm) plan = { windows: { action: 'arrange', layout: wm[1].replace(' ', '-'), limit: 1 }, label: `Moved to the ${wm[1].replace('-', ' ')}` };
     if (!plan) return null;
     const t0 = Date.now();
     if ((await run(this.h, plan, this.runStep)) === false) return null;
-    this.last = plan;
+    this.last = plan; this.lastAt = Date.now();
     if (plan.windows) this.windowAt = Date.now();
     return { label: plan.label, ms: Date.now() - t0 };
   }
@@ -235,6 +259,6 @@ class Instant {
   }
 }
 
-const isCommand = (text) => AGAIN.test(normalize(text)) || !!match(text) || WINDOW_FOLLOWUP.test(normalize(text));
+const isCommand = (text) => { const n = normalize(text); return AGAIN.test(n) || MORE.test(n) || LESS.test(n) || !!match(text) || WINDOW_FOLLOWUP.test(n); };
 
 module.exports = { Instant, match, normalize, isCommand };

@@ -99,6 +99,11 @@ class StreamRunner {
       const n = i + 1;
       s.queue = s.queue.then(async () => {
         if (s.failed || this.shouldStop()) { s.stopped = true; return; }
+        const prev = s.steps[n - 2];
+        if (prev) {
+          const { waitSettled, CHANGES_SCREEN } = require('./mcp');
+          if (CHANGES_SCREEN.has(prev.do)) await waitSettled(this.h, { quiet: 150, max: 1500 });
+        }
         this.onStep(step);
         try {
           const r = await this.runStep(this.h, step);

@@ -287,6 +287,44 @@ async function groupTabs(h, s) {
 
 const PRESSABLE = new Set(['AXButton', 'AXLink', 'AXMenuItem', 'AXMenuBarItem', 'AXCheckBox', 'AXRadioButton', 'AXTab', 'AXPopUpButton', 'AXDisclosureTriangle', 'AXMenuButton']);
 
+/**
+ * Wait until the front app stops changing, instead of a fixed sleep (Steelman / mac-cua): quick apps are read
+ * after ~0.2 s, a page that is still loading gets up to `max`. "Stopped changing" = the same fingerprint (front app,
+ * window title, focused element, window contents count) for `quiet` ms.
+ */
+async function waitSettled(h, { quiet = 200, max = 2500, poll = 60 } = {}) {
+  const t0 = Date.now();
+  let last = null, since = t0;
+  while (Date.now() - t0 < max) {
+    const fp = (await h.request('fingerprint', {}).catch(() => ({}))).fp || '';
+    if (fp !== last) { last = fp; since = Date.now(); }
+    else if (Date.now() - since >= quiet) return Date.now() - t0;
+    await new Promise((r) => setTimeout(r, poll));
+  }
+  return Date.now() - t0;
+}
+
+/**
+ * Loop guard (TipTour / iCode Dive): the same clicks or typing, again and again, with nothing changing, is a
+ * runaway. Repeating an act that just failed or changed nothing is refused once; a third identical act within a
+ * minute is refused too. Scrolls and plain keys are exempt ("scroll down" three times is normal).
+ */
+const CHANGES_SCREEN = new Set(['focus_app', 'open_url', 'search']);
+const recentActs = [];
+function loopCheck(steps) {
+  const meaningful = steps.filter((s) => !['scroll', 'key', 'autoscroll', 'move'].includes(s.do));
+  if (!meaningful.length) return null;
+  const sig = JSON.stringify(steps);
+  const now = Date.now();
+  while (recentActs.length && now - recentActs[0].at > 60e3) recentActs.shift();
+  const same = recentActs.filter((a) => a.sig === sig);
+  const prev = same[same.length - 1];
+  if (prev && prev.bad && now - prev.at < 30e3) return 'repeat_blocked: you just ran exactly these steps and they failed or changed nothing. Doing it again will not help: look at the screen, try a different way, or tell the user what is in the way.';
+  if (same.length >= 2) return 'repeat_blocked: these exact steps already ran twice in the last minute. Stop repeating: look at the screen and tell the user what is happening, or ask them.';
+  return null;
+}
+function noteAct(steps, bad) { recentActs.push({ sig: JSON.stringify(steps), at: Date.now(), bad }); if (recentActs.length > 20) recentActs.shift(); }
+
 function hasCardNumber(text) {
   for (const run of String(text).match(/\d[\d -]{11,}\d/g) || []) {
     const d = run.replace(/\D/g, '');
@@ -405,8 +443,13 @@ async function callTool(name, args = {}) {
   switch (name) {
     case 'look': {
       let res = await h.request('look', pick(args, ['image', 'app', 'max']));
-      // Some apps (many Electron ones) expose almost nothing: fall back to pixels automatically.
-      if (!args.image && res.count < 5 && !res.protected) res = await h.request('look', { ...pick(args, ['app', 'max']), image: true });
+      // Some apps (many Electron ones) expose almost nothing at first. Ask them once more to build their
+      // accessibility tree (Slack, VS Code, Discord usually answer the second time); only then fall back to pixels.
+      if (!args.image && res.count < 5 && !res.protected && !res.private) {
+        const again = await h.request('look', { ...pick(args, ['app', 'max']), reenable_ax: true }).catch(() => null);
+        if (again && again.count >= 5) res = again;
+        else res = await h.request('look', { ...pick(args, ['app', 'max']), image: true });
+      }
       return lookContent(res);
     }
     case 'act': {
@@ -420,11 +463,15 @@ async function callTool(name, args = {}) {
         log.push(...pre.log); start = pre.ran; failed = pre.failed || pre.stopped;
         if (failed && start < steps.length) log.push(`Not run: steps ${start + 1}–${steps.length} (${steps.slice(start).map((x) => x.do).join(', ')}). Nothing after the failure was done.`);
       }
+      const blocked = start === 0 ? loopCheck(steps) : null;
+      if (blocked) return [{ type: 'text', text: blocked }];
       const speed = speedPreset();
       const status = (r) => r && r.result === 'unverified' ? 'done, but nothing visibly changed (it may have missed: check before relying on it)' : 'ok';
       for (let i = start; !failed && i < steps.length; i++) {
         try {
           if (i > start && speed === 'deliberate') await new Promise((r) => setTimeout(r, 400));   // so you can follow along
+          // After switching app or loading a page, wait until it has settled before acting on it.
+          if (i > 0 && CHANGES_SCREEN.has(steps[i - 1].do)) await waitSettled(h, { quiet: 150, max: 1500 });
           const r = await runStep(h, steps[i]);
           log.push(`${i + 1}. ${steps[i].do} ${status(r)}`);
         } catch (e) {
@@ -434,9 +481,11 @@ async function callTool(name, args = {}) {
           break;
         }
       }
+      noteAct(steps, failed || log.some((l) => l.includes('nothing visibly changed')));
       const content = [{ type: 'text', text: (failed ? 'Stopped early.\n' : '') + log.join('\n') }];
       if (args.look_after ?? !args.reply) {
-        await new Promise((r) => setTimeout(r, args.settle_ms ?? (speed === 'fast' ? 150 : speed === 'deliberate' ? 450 : 300)));
+        if (args.settle_ms !== undefined) await new Promise((r) => setTimeout(r, args.settle_ms));
+        else await waitSettled(h, { quiet: speed === 'fast' ? 120 : speed === 'deliberate' ? 350 : 200, max: 2500 });
         const res = await h.request('look', { image: !!args.image_after });
         content.push(...lookContent(res));
       }
@@ -532,4 +581,4 @@ function serve() {
   });
 }
 
-module.exports = { redact, serve, callTool, runStep, TOOLS };
+module.exports = { redact, serve, callTool, runStep, TOOLS, waitSettled, CHANGES_SCREEN };

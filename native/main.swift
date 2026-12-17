@@ -218,13 +218,17 @@ func look(params: JSON) -> JSON {
     // Chromium and Electron only build their web accessibility tree when asked.
     // AXManualAccessibility is honoured by Chromium and Electron. AXEnhancedUserInterface also works
     // but breaks Chrome's window focus (typed keys get lost), so we make sure it is off.
+    // reenable_ax: the last read came back nearly empty. The setter may have "failed" while still working
+    // (Electron reports errors it doesn't mean), or the tree wasn't built yet: ask again and wait longer.
+    let retry = params["reenable_ax"] as? Bool == true
+    if retry { axEnabledPids.remove(app.processIdentifier) }
     if !axEnabledPids.contains(app.processIdentifier) {
         axEnabledPids.insert(app.processIdentifier)
         AXUIElementSetAttributeValue(axApp, "AXManualAccessibility" as CFString, kCFBooleanTrue)
         if chromiumBrowsers.contains(app.bundleIdentifier ?? "") {
             AXUIElementSetAttributeValue(axApp, "AXEnhancedUserInterface" as CFString, kCFBooleanFalse)
         }
-        usleep(350_000) // the tree is built asynchronously the first time
+        usleep(retry ? 900_000 : 350_000) // the tree is built asynchronously the first time
     }
 
     var root: AXUIElement = axApp
