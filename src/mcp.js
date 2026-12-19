@@ -251,6 +251,18 @@ function redact(text) {
     .replace(/((?:account|a\/c|acct)(?: ?(?:no|number|#))?[.:# ]{0,3})\b(\d{9,18})\b/gi, '$1[account number hidden]');
 }
 
+// Chrome-family and Safari only (AppleScript); a blank tab is the new-tab page or about:blank.
+function useBlankTab(app, url) {
+  const chromium = /chrome|brave|edge|arc|vivaldi|opera|chromium|comet|dia/i.test(app);
+  const safari = /^safari$/i.test(app);
+  if (!chromium && !safari) return Promise.resolve(false);
+  const q = (x) => '"' + String(x).replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"';
+  const script = chromium
+    ? `tell application ${q(app)}\nif (count of windows) is 0 then return "no"\nset t to active tab of front window\nset u to URL of t\nif u starts with "chrome://newtab" or u starts with "chrome://new-tab-page" or u is "about:blank" or u is "" then\nset URL of t to ${q(url)}\nreturn "yes"\nend if\nreturn "no"\nend tell`
+    : `tell application "Safari"\nif (count of windows) is 0 then return "no"\nset t to current tab of front window\nset u to ""\ntry\nset u to URL of t\nend try\nif u is missing value or u is "" or u is "favorites://" or u is "about:blank" then\nset URL of t to ${q(url)}\nreturn "yes"\nend if\nreturn "no"\nend tell`;
+  return new Promise((res) => execFile('/usr/bin/osascript', ['-e', script], { timeout: 3000 }, (e, out) => res(!e && String(out).trim() === 'yes')));
+}
+
 function lookContent(res) {
   const content = [{ type: 'text', text: redact(res.tree) + (res.image_error ? `\n(screenshot failed: ${res.image_error})` : '') }];
   if (res.image) content.push({ type: 'image', data: res.image, mimeType: 'image/jpeg' });
@@ -458,6 +470,9 @@ async function runStep(h, s) {
       // No browser named: the one in front, or the one you used last, not the system default (which may be
       // a different browser than the Chrome you just opened).
       if (!s.name && !bg) { const hint = await h.request('browser_hint').catch(() => ({})); if (hint.name) s = { ...s, name: hint.name }; }
+      // The tab in front is an empty new tab (you just said "open another tab"): load the page there instead of
+      // adding yet another tab.
+      if (!bg && s.name && await useBlankTab(s.name, url)) { await h.request('focus_app', { name: s.name }); return; }
       const args = [...(bg ? ['-g'] : []), ...(s.name ? ['-a', s.name, url] : [url])];
       await new Promise((res, rej) => execFile('/usr/bin/open', args, (e) => (e ? rej(new Error('could not open ' + url)) : res())));
       if (bg) { await setBackground(h, true, s.name || bg.app); return; }

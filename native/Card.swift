@@ -10,7 +10,12 @@ private let cAccent2 = Color(red: 0.98, green: 0.66, blue: 0.45)
 
 var defaultAnim: Double = 0.14   // pointer glide time; set by the speed preset
 
+/// A recommendation: a verdict, ranked options, an optional caveat.
+struct PickItem { let name: String; let why: String; let price: String }
+struct Pick { let headline: String; let items: [PickItem]; let note: String }
+
 final class CardModel: ObservableObject {
+    @Published var pick: Pick?
     @Published var text = ""
     @Published var choices: [String] = []
     @Published var question = true
@@ -63,6 +68,83 @@ struct Choice: View {
     }
 }
 
+/// The recommendation card's buttons: the first a small filled pill, the other plain text.
+struct PillButton: View {
+    let label: String
+    let primary: Bool
+    let tap: () -> Void
+    @State private var hover = false
+    var body: some View {
+        Button(action: tap) {
+            Text(label)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundColor(primary ? Color(white: 0.07) : .white.opacity(hover ? 0.9 : 0.55))
+                .lineLimit(1).fixedSize()
+                .padding(.horizontal, primary ? 11 : 6).padding(.vertical, 5)
+                .background(Capsule().fill(primary ? Color.white.opacity(hover ? 1 : 0.92) : Color.clear))
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .onHover { h in withAnimation(.easeOut(duration: 0.12)) { hover = h } }
+    }
+}
+
+/// Verdict, then the options as quiet rows (the best one tagged), price on the right, a caveat, two buttons.
+struct PickView: View {
+    let pick: Pick
+    let choices: [String]
+    let answer: (String) -> Void
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text(pick.headline)
+                .font(.system(size: 14.5, weight: .semibold))
+                .foregroundColor(.white.opacity(0.96))
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.bottom, 8)
+            ForEach(Array(pick.items.enumerated()), id: \.offset) { i, it in
+                Rectangle().fill(Color.white.opacity(0.07)).frame(height: 0.5)
+                row(it, top: i == 0)
+            }
+            if !pick.note.isEmpty {
+                Text(pick.note).font(.system(size: 11)).foregroundColor(.white.opacity(0.38))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, 6)
+            }
+            if !choices.isEmpty {
+                HStack(spacing: 4) {
+                    ForEach(Array(choices.prefix(2).enumerated()), id: \.offset) { i, c in PillButton(label: c, primary: i == 0) { answer(c) } }
+                }
+                .padding(.top, 12)
+            }
+        }
+        .frame(width: 300, alignment: .leading)
+    }
+
+    @ViewBuilder func row(_ it: PickItem, top: Bool) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(it.name).font(.system(size: 12.5, weight: .medium)).foregroundColor(.white.opacity(top ? 0.95 : 0.75)).lineLimit(1)
+                    if top {
+                        Text("Best").font(.system(size: 9, weight: .semibold)).foregroundColor(cAccent2)
+                            .padding(.horizontal, 5).padding(.vertical, 1.5)
+                            .background(Capsule().fill(cAccent.opacity(0.16)))
+                    }
+                }
+                if !it.why.isEmpty {
+                    Text(it.why).font(.system(size: 11)).foregroundColor(.white.opacity(0.42)).lineLimit(1)
+                }
+            }
+            Spacer(minLength: 8)
+            if !it.price.isEmpty {
+                Text(it.price).font(.system(size: 12, weight: .regular).monospacedDigit())
+                    .foregroundColor(.white.opacity(top ? 0.9 : 0.6)).lineLimit(1).fixedSize()
+            }
+        }
+        .padding(.vertical, 8)
+    }
+}
+
 struct GlassBackground: NSViewRepresentable {
     func makeNSView(context: Context) -> NSVisualEffectView {
         let v = NSVisualEffectView()
@@ -80,6 +162,36 @@ struct CardView: View {
     @Environment(\.accessibilityReduceMotion) private var still
 
     var body: some View {
+        Group {
+            if let pk = m.pick {
+                PickView(pick: pk, choices: m.choices, answer: answer)
+                    .padding(.horizontal, 16).padding(.top, 13).padding(.bottom, 12)
+            } else { plain }
+        }
+        .background(ZStack { GlassBackground(); Color.black.opacity(m.pick == nil ? 0.5 : 0.78) })
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Color.white.opacity(0.08), lineWidth: 0.5))
+        .overlay(alignment: .topTrailing) {
+            // Close appears only when you point at the card.
+            Button(action: close) {
+                Image(systemName: "xmark").font(.system(size: 7, weight: .bold)).foregroundColor(.white.opacity(0.55))
+                    .frame(width: 16, height: 16).background(Circle().fill(Color.white.opacity(0.1)))
+            }
+            .buttonStyle(.plain)
+            .opacity(hover ? 1 : 0)
+            .offset(x: 5, y: -5)
+        }
+        .onHover { h in withAnimation(.easeOut(duration: 0.15)) { hover = h } }
+        .shadow(color: .black.opacity(0.28), radius: 18, y: 8)
+        .fixedSize()
+        .padding(26)   // room for the shadow
+        .opacity(m.shown ? 1 : 0)
+        .scaleEffect(m.shown ? 1 : 0.98)
+        .offset(y: m.shown ? 0 : 4)
+        .animation(still ? .easeInOut(duration: 0.15) : .spring(response: 0.42, dampingFraction: 0.9), value: m.shown)
+    }
+
+    var plain: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .firstTextBaseline, spacing: 9) {
                 Circle()
@@ -103,27 +215,6 @@ struct CardView: View {
             }
         }
         .padding(.leading, 14).padding(.trailing, 18).padding(.vertical, 11)
-        .background(ZStack { GlassBackground(); Color.black.opacity(0.5) })
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Color.white.opacity(0.08), lineWidth: 0.5))
-        .overlay(alignment: .topTrailing) {
-            // Close appears only when you point at the card.
-            Button(action: close) {
-                Image(systemName: "xmark").font(.system(size: 7, weight: .bold)).foregroundColor(.white.opacity(0.55))
-                    .frame(width: 16, height: 16).background(Circle().fill(Color.white.opacity(0.1)))
-            }
-            .buttonStyle(.plain)
-            .opacity(hover ? 1 : 0)
-            .offset(x: 5, y: -5)
-        }
-        .onHover { h in withAnimation(.easeOut(duration: 0.15)) { hover = h } }
-        .shadow(color: .black.opacity(0.28), radius: 18, y: 8)
-        .fixedSize()
-        .padding(26)   // room for the shadow
-        .opacity(m.shown ? 1 : 0)
-        .scaleEffect(m.shown ? 1 : 0.98)
-        .offset(y: m.shown ? 0 : 4)
-        .animation(still ? .easeInOut(duration: 0.15) : .spring(response: 0.42, dampingFraction: 0.9), value: m.shown)
     }
 }
 
@@ -153,11 +244,12 @@ final class Card {
         window.contentView = host
     }
 
-    func show(_ text: String, choices: [String], question: Bool) {
+    func show(_ text: String, choices: [String], question: Bool, pick: Pick? = nil) {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !t.isEmpty else { hide(); return }
+        guard !t.isEmpty || pick != nil else { hide(); return }
         hideWork?.cancel()
         model.shown = false
+        model.pick = pick
         model.text = String(t.prefix(question ? 220 : 600))
         model.choices = Array(choices.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }.prefix(4))
         model.question = question
@@ -173,7 +265,8 @@ final class Card {
         // Questions wait for you (Glider stays awake 45 s); answers fade after a while.
         let w = DispatchWorkItem { [weak self] in self?.hide() }
         hideWork = w
-        DispatchQueue.main.asyncAfter(deadline: .now() + (question ? 45 : 14 + Double(t.count) / 30), execute: w)
+        // A recommendation stays up until you close it, answer, or 60 s pass: you're reading and deciding.
+        DispatchQueue.main.asyncAfter(deadline: .now() + (pick != nil ? 60 : question ? 45 : 14 + Double(t.count) / 30), execute: w)
     }
 
     func hide() {

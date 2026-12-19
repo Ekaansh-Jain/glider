@@ -770,7 +770,18 @@ func focusApp(_ name: String, done: @escaping (JSON) -> Void) {
             expectedPid = nil; expectedName = ""
             done(["ok": true, "note": "\(cleanName(app.localizedName)) is in front now. It is protected, so you cannot click or type in it."]); return
         }
-        done(["error": protectedError(name)]); return
+        // Not running: opening it is harmless (you asked to go there); operating it stays blocked.
+        let launcher = Process()
+        launcher.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+        launcher.arguments = ["-a", name]
+        if (try? launcher.run()) != nil {
+            launcher.waitUntilExit()
+            if launcher.terminationStatus == 0 {
+                expectedPid = nil; expectedName = ""
+                done(["ok": true, "note": "\(name) is opening. It is protected, so you cannot click or type in it."]); return
+            }
+        }
+        done(["error": "could not open \(name)"]); return
     }
     let proc = Process()
     proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
@@ -1709,7 +1720,13 @@ func handle(_ fd: Int32, _ msg: JSON) {
         if let ph = (p["phase"] as? String).flatMap(IslandPhase.init(rawValue:)) { island.model.set(ph, text: p["text"] as? String) }
         else if let t = p["text"] as? String { island.model.text = t }
         if let st = p["step"] as? String { island.model.addStep(st); overlay.setLabel(st) }
-        if let q = p["bubble"] as? String {
+        if let pk = p["pick"] as? JSON, let head = pk["headline"] as? String {
+            let items = (pk["items"] as? [JSON] ?? []).prefix(4).map {
+                PickItem(name: $0["name"] as? String ?? "", why: $0["why"] as? String ?? "", price: $0["price"] as? String ?? "")
+            }
+            card.show(head, choices: p["choices"] as? [String] ?? [], question: false,
+                      pick: Pick(headline: head, items: Array(items), note: pk["note"] as? String ?? ""))
+        } else if let q = p["bubble"] as? String {
             card.show(q, choices: p["choices"] as? [String] ?? [], question: p["question"] as? Bool ?? q.hasSuffix("?"))
         }
         if let m = p["media"] as? Bool { island.model.mediaLowered = m }
