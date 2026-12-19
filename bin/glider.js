@@ -872,6 +872,11 @@ async function session({ voice, task }) {
         h.request('island', { phase: 'hearing', text: partial + ' …' }).catch(() => {});
         return;
       }
+      // A lone "yes / okay / thanks" when nothing was asked is an aside (or audio playing), not a request.
+      if (/^(yes|yeah|yep|ok|okay|sure|thanks|thank you|right|cool|nice|done|haan|han|achha)[.?!,]*$/i.test(text) && !agent.busy
+          && Date.now() - (agent.lastQuestionAt || 0) > 60000 && !pausedTask) {
+        console.log(`   (ignored “${text}”: nothing was asked)`); return;
+      }
       if (!/\s/.test(text) && !ONE_WORD_OK.test(text) && !agent.busy && !isCommand(text)) {
         // A lone app or site name ("Chrome", "YouTube") means open it; any other lone word is probably noise.
         const word = text.replace(/[.!?,]/g, '');

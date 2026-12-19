@@ -64,6 +64,8 @@ Speed matters more than anything:
 - Searching anything (web, YouTube, maps, shopping, GitHub…): use an act step {do:"search", text, site}; then click the result by label in the same act call if they asked to open or play it.
 - "Search X" / "find X" / "play X" with no place named means: in the app or site they are using right now (the front window, or the one you used last), if it can search. Use Google only when nothing in use fits. The same goes for every verb: "open", "add", "send", "filter", "sort" happen where they are working, not in a new place.
 - "This", "selected", "what I copied": call context first to read the selection and clipboard. To put a result somewhere, use act copy then key cmd+v.
+- Your tools are named mcp__glider__act, mcp__glider__windows, mcp__glider__watch … (never call a bare "windows" or "act").
+- Keys (cmd+t new tab, cmd+w, cmd+r, typing) go to the app's FRONT window. When the user means another window of the same app ("on the bottom one", "in the left window"), FIRST bring it forward: windows arrange layout "focus" windows:[id] (ids from [Screen now]), then press the keys.
 - Windows: use the windows tool (list, arrange) to move, tile, maximize or minimize windows; never drag. Layouts include halves (left, right, top, bottom) and quarters (top-left … bottom-right); pass windows:[id] to move just one.
 - Chrome tab groups: look once to read the tab titles, then ONE act step {do:"group_tabs", groups:[{name, tabs:[words from each title]}]} with a reply. Never group tabs by right-clicking yourself.
 
@@ -286,6 +288,7 @@ class Agent {
       for (const c of m.message?.content || []) {
         if (c.type === 'tool_use') {
           t.actions++;
+          if (/(act|windows|watch|confirm)$/.test(c.name)) t.didAct = true;
           this.screenPeek = null;   // the screen is about to change: that read-ahead is stale now
           if (/windows$/.test(c.name)) global.__gliderWindowAt = Date.now();
           // act with a reply finishes the task: remember it so we can end as soon as its steps succeed.
@@ -379,7 +382,8 @@ class Agent {
         const full = String(t.lastText || m.result || '').replace(/\s*\[([^\[\]]*\|[^\[\]]*)\]\s*$/, '')
           .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1').replace(/[*_`#>]+/g, '').replace(/[ \t]+/g, ' ').replace(/\n{2,}/g, '\n').trim();
         const asked = /\?\s*$|^(?:\([^)]*\) )?(?:what|which|who|whom|why|how|should|would|is|are|does|do|can you (?:recommend|suggest|tell|explain|compare)|recommend|suggest|compare|explain|tell me|best|kaun|kya|kaisa|kitna)\b/i.test(t.said.trim());
-        const isAnswer = !/\?\s*["”]?\s*$/.test(reply) && full && (asked || (t.actions === 0 && full.length > reply.length + 20) || full.includes('\n'));
+        // Doing a task ("can you open Chrome and refresh?") is not an answer to show on a card.
+        const isAnswer = !t.didAct && !/\?\s*["”]?\s*$/.test(reply) && full && (asked || (t.actions === 0 && full.length > reply.length + 20) || full.includes('\n'));
         const pick = parsePick(t.lastText || m.result);
         if (pick) {
           // Spoken and shown on the island: just the verdict.

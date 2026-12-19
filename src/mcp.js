@@ -118,7 +118,7 @@ const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['list', 'arrange'] },
+        action: { type: 'string', enum: ['list', 'arrange'] },   // layout "focus" + windows:[id] brings that window to the front
         layout: { type: 'string', enum: ['grid', 'columns', 'rows', 'left', 'right', 'top', 'bottom', 'top-left', 'top-right', 'bottom-left', 'bottom-right', 'maximize', 'center', 'cascade', 'minimize', 'restore'] },
         apps: { type: 'array', items: { type: 'string' } },
         windows: { type: 'array', items: { type: 'number' } },

@@ -86,6 +86,16 @@ func arrange(_ p: JSON) -> JSON {
     }
     if let k = p["limit"] as? Int, k > 0 { wins = Array(wins.prefix(k)) }   // front window first
     if wins.isEmpty { return ["error": "no matching windows"] }
+    // Bring one window to the front (so ⌘T, ⌘W, typing… go to it), without moving it.
+    if layout == "focus" || layout == "front" || layout == "raise" {
+        let w = wins[0]
+        if w.minimized { AXUIElementSetAttributeValue(w.el, kAXMinimizedAttribute as CFString, kCFBooleanFalse) }
+        AXUIElementSetAttributeValue(w.el, kAXMainAttribute as CFString, kCFBooleanTrue)
+        AXUIElementPerformAction(w.el, kAXRaiseAction as CFString)
+        w.app.activate()
+        expectedPid = w.app.processIdentifier; expectedName = cleanName(w.app.localizedName)
+        return ["ok": true, "front": "\(cleanName(w.app.localizedName)): \(w.title)"]
+    }
     let a = workArea()
     let gap: CGFloat = 8
     let n = wins.count
