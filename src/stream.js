@@ -31,8 +31,8 @@ function completeSteps(buf) {
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 
 class StreamRunner {
-  constructor({ h, runStep, onStep = () => {}, shouldStop = () => false }) {
-    this.h = h; this.runStep = runStep; this.onStep = onStep; this.shouldStop = shouldStop;
+  constructor({ h, runStep, onStep = () => {}, onResult = () => {}, gate = async () => ({ go: true }) }) {
+    this.h = h; this.runStep = runStep; this.onStep = onStep; this.onResult = onResult; this.gate = gate;
     this.blocks = new Map();   // content block index → stream
     this.recent = [];          // finished streams, waiting for the MCP server to claim them
     this.ids = new Set();      // tool_use ids whose steps were streamed
@@ -83,7 +83,7 @@ class StreamRunner {
     } else if (e.type === 'content_block_stop') {
       const s = this.blocks.get(e.index);
       if (!s) return;
-      this.pump(s);
+      this.pump(s, true);
       s.closed = true;
       this.blocks.delete(e.index);
       this.recent.push(s);
@@ -91,32 +91,38 @@ class StreamRunner {
     }
   }
 
-  pump(s) {
+  pump(s, end = false) {
+    // Where to work must be known before the first step runs. Claude writes it first; if it didn't, the whole call is
+    // waited for (steps used to start in the wrong window when "which window" came after them).
+    if (s.where === undefined) {
+      const k = s.buf.search(/"steps"\s*:/), w = s.buf.match(/"where"\s*:\s*"([^"]*)"/);
+      if (w && (w.index < k || end)) s.where = w[1]; else if (end) s.where = 'front'; else return;
+    }
     const found = completeSteps(s.buf);
     for (let i = s.steps.length; i < found.length; i++) {
       const step = found[i];
       s.steps.push(step);
       const n = i + 1;
       s.queue = s.queue.then(async () => {
-        if (s.failed || this.shouldStop()) { s.stopped = true; return; }
+        if (s.failed || s.stopped) return;
+        // The hands wait until you have finished the sentence, and stop the moment you say stop.
+        const g = await this.gate(s.epoch, s.started);
+        if (!g.go) { s.stopped = true; return; }
+        if (g.cut) { s.stopped = s.heard = true; return; }
+        s.epoch = g.epoch;
+        const S = require('./steps');
         if (n === 1) {
-          // Background or not is decided by the keys written before "steps" (the schema puts them first).
-          const head = s.buf.slice(0, s.buf.indexOf('"steps"'));
-          const on = /"background"\s*:\s*true/.test(head);
-          const app = (head.match(/"app"\s*:\s*"([^"]+)"/) || [])[1];
-          try { await require('./mcp').setBackground(this.h, on, app); } catch (err) { s.log.push(`Could not work in the background: ${err.message}`); s.failed = true; return; }
+          try { await S.goTo(this.h, s.where); } catch (err) { s.log.push(`Could not start: ${err.message}`); s.failed = true; return; }
         }
         const prev = s.steps[n - 2];
-        if (prev) {
-          const { waitSettled, CHANGES_SCREEN } = require('./mcp');
-          if (CHANGES_SCREEN.has(prev.do)) await waitSettled(this.h, { quiet: 150, max: 1500 });
-        }
+        if (prev && S.CHANGES_SCREEN.has(prev.do)) await S.waitSettled(this.h, { quiet: 150, max: 1500 });
         this.onStep(step);
         try {
           const r = await this.runStep(this.h, step);
-          s.log.push(`${n}. ${step.do} ${r && r.result === 'unverified' ? 'done, but nothing visibly changed (it may have missed: check before relying on it)' : 'ok'}`);
+          s.log.push(S.report(n, step, r)); this.onResult(step, r);
+          if (r?.result === 'heard') s.stopped = s.heard = true;
         }
-        catch (err) { s.log.push(`${n}. ${step.do} FAILED: ${err.message}`); s.failed = true; }
+        catch (err) { s.log.push(`${n}. ${step.do}: FAILED: ${err.message}`); s.failed = true; }
         s.ran = n;
       });
     }
@@ -124,16 +130,17 @@ class StreamRunner {
 
   /** The MCP server's act call: report what already ran for these steps (waiting for it to finish). */
   async claim(steps) {
+    if (!steps.length) return { ran: 0, log: [] };   // only a reply: nothing to look for (this used to wait 1.5 s)
     const deadline = Date.now() + 1500;
     let s;
     // The act call can arrive a moment before content_block_stop; wait briefly for the matching stream.
     while (!(s = this.recent.find((x) => !x.claimed && x.steps.length && x.steps.every((st, i) => same(st, steps[i]))))) {
-      if (Date.now() > deadline) return { ran: 0, log: [] };
+      if (Date.now() > deadline) return { ran: 0, log: [] };   // nothing was streamed for it
       await new Promise((r) => setTimeout(r, 30));
     }
     s.claimed = true;
     await s.queue;
-    return { ran: s.log.length, log: s.log, failed: s.failed, stopped: !!s.stopped };
+    return { ran: s.ran || 0, log: s.log.map(require('./redact').redact), failed: s.failed, stopped: !!s.stopped, heard: !!s.heard };
   }
 }
 
@@ -145,7 +152,7 @@ function claimStreamed(steps) {
     const c = net.createConnection(sock);
     let buf = '';
     const done = (v) => { clearTimeout(t); c.destroy(); resolve(v); };
-    const t = setTimeout(() => done(null), 30000);
+    const t = setTimeout(() => done(null), 120000);
     c.setEncoding('utf8');
     c.on('connect', () => c.write(JSON.stringify({ steps }) + '\n'));
     c.on('data', (d) => { buf += d; const i = buf.indexOf('\n'); if (i >= 0) { try { done(JSON.parse(buf.slice(0, i))); } catch { done(null); } } });
@@ -154,14 +161,14 @@ function claimStreamed(steps) {
 }
 
 /** From the MCP tool process: ask the Glider process to do something (see global.__gliderCalls). */
-function callGlider(call, args) {
+function callGlider(call, args, timeout = 15000) {
   const sock = process.env.GLIDER_AGENT_SOCK;
   if (!sock || !fs.existsSync(sock)) return Promise.resolve({ error: 'only available when Glider is running' });
   return new Promise((resolve) => {
     const c = net.createConnection(sock);
     let buf = '';
     const done = (v) => { clearTimeout(t); c.destroy(); resolve(v); };
-    const t = setTimeout(() => done({ error: 'Glider did not answer' }), 15000);
+    const t = setTimeout(() => done({ error: 'Glider did not answer' }), timeout);
     c.setEncoding('utf8');
     c.on('connect', () => c.write(JSON.stringify({ call, args }) + '\n'));
     c.on('data', (d) => { buf += d; const i = buf.indexOf('\n'); if (i >= 0) { try { done(JSON.parse(buf.slice(0, i))); } catch { done({ error: 'bad answer' }); } } });

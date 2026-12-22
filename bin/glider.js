@@ -8,24 +8,35 @@ const whisper = require('../src/whisper');
 
 // The last 300 lines of output, for `glider logs`. The running session's lines are also mirrored to
 // ~/.glider/last-session.log (owner-only, replaced at every start, at most 300 lines) so a crash or an
-// accidental quit can still be diagnosed. Only Glider's own log lines: never screenshots or screen trees.
+// accidental quit can still be diagnosed. On disk they carry NO words: what you said, what was read, typed or
+// answered is replaced by its length (see forDisk). The full text exists only in this process's memory.
 const LOG_RING = (global.__gliderLogs = []);
 const rawLog = console.log;
 const LOG_FILE = require('path').join(require('os').homedir(), '.glider', 'last-session.log');
 let logFlush = null;
+/** A log line without anything you said or that was on your screen. */
+const MORE_LINES = '\u200b';
+const forDisk = (l) => {
+  const m = l.match(/^(\d\d:\d\d:\d\d )?(.*)$/s), t = m[1] || '', x = m[2];
+  if (x.startsWith(MORE_LINES)) return `${t}   [${x.length - 1} characters]`;   // the rest of something with several lines: always content
+  // Lines that are all content: the request, the answer, cards, notices, errors from pages, and their continuation lines.
+  if (/^\s*(?:🗣|✓|🗒|🔔|⌨️|✍️|👁|▶️|↻|↪|🛠|✗|⚠️|💥)/u.test(x) || /^ {8,}/.test(x) || / ✗ /.test(x)) { const head = x.match(/^\s*\S+/)[0]; const tail = (x.match(/\([\d.]+s, \d+ tool calls?[^)]*\)\s*$/) || [''])[0]; return `${t}${head} [${x.length} characters]${tail ? ' ' + tail : ''}`; }
+  return t + x.replace(/[“"][^”"]*[”"]/g, (q) => `[${q.length - 2} characters]`).replace(/(→ (?:Opening|Searching|Click|Double click|Typing|Pointing:?)).*$/, '$1 …');
+};
+const writeLog = () => { try { require('fs').writeFileSync(LOG_FILE, LOG_RING.map(forDisk).join('\n') + '\n', { mode: 0o600 }); } catch {} };
 console.log = (...a) => {
   const t = new Date().toTimeString().slice(0, 8);
-  for (const line of a.join(' ').split('\n')) if (line.trim()) LOG_RING.push(`${t} ${line}`);
+  a.join(' ').split('\n').filter((x) => x.trim()).forEach((line, i) => LOG_RING.push(`${t} ${i ? MORE_LINES : ''}${line}`));
   if (global.__gliderMain && !logFlush) logFlush = setTimeout(() => {
     logFlush = null;
-    try { require('fs').writeFileSync(LOG_FILE, LOG_RING.join('\n') + '\n', { mode: 0o600 }); } catch {}
+    writeLog();
   }, 300);
   if (LOG_RING.length > 300) LOG_RING.splice(0, LOG_RING.length - 300);
   rawLog(...a);
 };
 
-process.on('uncaughtException', (e) => { console.log(`💥  ${e && e.stack || e}`); try { require('fs').writeFileSync(LOG_FILE, LOG_RING.join('\n') + '\n', { mode: 0o600 }); } catch {} process.exit(1); });
-process.on('exit', (code) => { if (!global.__gliderMain) return; LOG_RING.push(`${new Date().toTimeString().slice(0, 8)} (Glider exited, code ${code})`); try { require('fs').writeFileSync(LOG_FILE, LOG_RING.join('\n') + '\n', { mode: 0o600 }); } catch {} });
+process.on('uncaughtException', (e) => { console.log(`💥  ${e && e.stack || e}`); LOG_RING.push(`crash at ${String(e && e.stack || '').split('\n').slice(1, 4).map((x) => x.trim().replace(/\(.*\//, '(')).join(' < ')}`); writeLog(); process.exit(1); });
+process.on('exit', (code) => { if (!global.__gliderMain) return; LOG_RING.push(`${new Date().toTimeString().slice(0, 8)} (Glider exited, code ${code})`); writeLog(); });
 
 const argv = process.argv.slice(2);
 const flag = (name) => { const i = argv.indexOf(name); if (i < 0) return undefined; const v = argv[i + 1]; argv.splice(i, 2); return v; };
@@ -70,7 +81,7 @@ const HELP = `glider: talk to Claude Code and watch it use your Mac
   glider words add "<name>"          a name it mishears, e.g. "Mr Who's The Boss" (list / remove / clear)
                          (or say "remember to sign my Gmail emails as …")
   glider say <words>     send a request to the running Glider as if you said it
-  glider logs [-f]       what Glider did recently (kept in its memory only, never on disk)
+  glider logs [-f]       what Glider did recently (the words are kept in its memory only; the copy on disk has none)
   glider privacy         show what Claude would see in the app in front (sends nothing)
   glider whisper-setup   install local Whisper speech-to-text (voice stays on your Mac,
                          much better Hindi/Hinglish; ~550 MB download)
@@ -138,15 +149,17 @@ function sweepLeftovers() {
   const me = process.pid;
   const gliderJs = path.join(__dirname, 'glider.js');
   let killed = 0;
+  const others = new Set();   // Gliders started from another folder: theirs is not ours to clean up
   try {
     const ps = require('child_process').execFileSync('/bin/ps', ['-axo', 'pid=,command='], { encoding: 'utf8' });
+    for (const line of ps.split('\n')) { const m = line.trim().match(/^(\d+)\s+(.*\/glider\.js(?:\s.*)?)$/); if (m && +m[1] !== me && !m[2].includes(gliderJs)) others.add(m[1]); }
     for (const line of ps.split('\n')) {
       const m = line.trim().match(/^(\d+)\s+(.*)$/); if (!m) continue;
       const pid = +m[1], cmd = m[2];
       if (pid === me) continue;
       const ours = cmd.includes('/Glider.app/Contents/MacOS/Glider')
         || (cmd.includes('whisper-server') && cmd.includes(path.join(dir, 'whisper.sock')))
-        || (/\bclaude\b/.test(cmd) && /glider-mcp-\d+\.json/.test(cmd))
+        || (/\bclaude\b/.test(cmd) && /glider-mcp-\d+\.json/.test(cmd) && !others.has(cmd.match(/glider-mcp-(\d+)\.json/)[1]))
         || cmd.includes(gliderJs);   // any other Glider process from this install (voice, mcp, typed sessions)
       if (ours) { try { process.kill(pid, 'SIGTERM'); killed++; } catch {} }
     }
@@ -154,7 +167,7 @@ function sweepLeftovers() {
   // Sockets, recordings left by a crash, and Claude's tool config files.
   try { for (const f of fs.readdirSync(dir)) if (/^(agent-\d+\.sock|glider\.sock|whisper\.sock)$/.test(f)) fs.rmSync(path.join(dir, f), { force: true }); } catch {}
   try { for (const f of fs.readdirSync(path.join(dir, 'tmp'))) fs.rmSync(path.join(dir, 'tmp', f), { force: true, recursive: true }); } catch {}
-  try { for (const f of fs.readdirSync(os.tmpdir())) if (/^glider-mcp-\d+\.json$/.test(f)) fs.rmSync(path.join(os.tmpdir(), f), { force: true }); } catch {}
+  try { for (const f of fs.readdirSync(os.tmpdir())) if (/^glider-mcp-\d+(?:\.json|-settings\.json|-done\.sh)$/.test(f) && !others.has(f.match(/\d+/)[0])) fs.rmSync(path.join(os.tmpdir(), f), { force: true }); } catch {}
   return killed;
 }
 
@@ -285,7 +298,7 @@ function noteCmd(args) {
 
 /** Show exactly what Claude would get from the front app right now (nothing is sent anywhere). */
 async function privacyTest() {
-  const { redact } = require('../src/mcp');
+  const { redact } = require('../src/redact');
   const h = await connect();
   console.log('Switch to the app you want to check; reading it in 3 seconds…');
   await new Promise((r) => setTimeout(r, 3000));
@@ -327,12 +340,6 @@ function languages() {
   const want = opts.lang ? opts.lang.split(/[,\s]+/) : ['en'];
   return want.map((l) => (l === 'en' ? en : l === 'hi' ? 'hi-IN' : l));
 }
-
-/** One-word utterances that are real answers; other single words are usually background noise. */
-const ONE_WORD_OK = /^(yes|yeah|yep|no|nope|stop|cancel|ok|okay|sure|continue|done|thanks|haan|han|nahi|nahin|ruko|bas|हां|हाँ|नहीं|रुको|बस|ठीक)[.?!,]*$/i;
-
-/** Sounds that are not instructions. */
-const FILLER = /^(um+|uh+|hmm+|mm+|ah+|so|so like|like|okay so|and|yeah so|haan|achha|hm+|अच्छा|हां|हम्म)[.?!,]*$/i;
 
 async function needPermissions(h) {
   let s = await h.request('status');
@@ -431,6 +438,16 @@ async function session({ voice, task }) {
       await h.request('audio', { action: 'set', volume: to, ramp: 0.25 }).catch(() => {});
       console.log(`   🔉 audio was playing: lowered it while I listen (${Math.round(st.volume * 100)}% → ${Math.round(to * 100)}%)`);
     },
+    /** "Volume up" while the music is lowered: change the volume you'll get back, and what you hear now with it.
+     *  (It used to raise the lowered volume, then leave the Mac there: "louder" ended quieter.) */
+    async adjust(by) {
+      if (!this.on) return false;
+      let s; try { s = JSON.parse(require('fs').readFileSync(DUCK_FILE, 'utf8')); } catch { return false; }
+      s.orig = Math.max(0, Math.min(1, s.orig + by / 100)); s.to = Math.max(0.03, s.orig * 0.2);
+      try { require('fs').writeFileSync(DUCK_FILE, JSON.stringify(s), { mode: 0o600 }); } catch {}
+      await h.request('audio', { action: 'set', volume: s.to, ramp: 0.1 }).catch(() => {});
+      return true;
+    },
     async stop() {
       let saved = null; try { saved = JSON.parse(require('fs').readFileSync(DUCK_FILE, 'utf8')); } catch {}
       this.on = false; agent.mediaPlaying = false;
@@ -444,6 +461,7 @@ async function session({ voice, task }) {
       console.log('   🔊 volume restored');
     },
   };
+  global.__gliderVolume = (by) => duck.adjust(by);
   setImmediate(() => duck.stop());   // a previous run that ended while lowered
    // this process is the running Glider: mirror its log (see top of file)
   // Remember what Glider last said out loud, so its own voice coming back through the mic (speakers, room echo)
@@ -464,7 +482,7 @@ async function session({ voice, task }) {
   const agent = new Agent({ helper: h, model, allow, speak, voiceLang: languages()[0], saveHistory: opts.saveHistory, guide: opts.guide, pointer: opts.pointer });
   await h.request('island', { driver: true, resting: 'hidden' });   // starts asleep; waking (listen on) makes it 'listening'
   // Short, exact commands ("scroll down", "next tab", "open Safari") run locally with no model call.
-  const instant = opts.instant === false ? null : new Instant(h, require('../src/mcp').runStep);
+  const instant = opts.instant === false ? null : new Instant(h, require('../src/steps').runStep);
 
   // Watches ("tell me when…") and background coding tasks ("fix this") live in this long-running process.
   const { Watches, Workers } = require('../src/features');
@@ -474,7 +492,7 @@ async function session({ voice, task }) {
     h.request('island', { phase: 'done', text: `🔔 ${text}` }).catch(() => {});
     if (speak) h.request('speak', { text, lang: languages()[0] }).catch(() => {});
   };
-  const tellClaude = (text) => { if (!agent.busy) agent.say(text); else agent.idle().then(() => tellClaude(text)); };
+  const tellClaude = (text) => { if (!agent.busy) agent.say(text, { auto: true }); else agent.idle().then(() => tellClaude(text)); };
   const watches = new Watches({ helper: h, say: announce, log: console.log, onFire: (w, detail) => {
     console.log(`👁  standing order #${w.id} fired: ${w.what} (${detail})`);
     if (!w.repeat) finished(`w${w.id}`, { id: `w${w.id}`, kind: 'watch', title: `${w.what[0].toUpperCase()}${w.what.slice(1)}`, state: 'done' });
@@ -485,7 +503,7 @@ async function session({ voice, task }) {
     h.request('chime', { name: 'Glass' }).catch(() => {});
     h.request('island', { phase: 'working', text: `👁 ${w.what}: ${w.then}` }).catch(() => {});
     tellClaude(`(Standing order #${w.id} fired. The user said earlier: "${w.said}". It happened: ${detail} in ${w.app}. Now do what they asked: ${w.then}. ` +
-      `The user is busy with something else: use act with background:true and app:"${w.app}" so their screen is not taken over (look reads that app). ` +
+      `The user is busy with something else: use act with where:"background: ${w.app}" so their screen is not taken over (look with app:"${w.app}" reads it). ` +
       'Anything that sends, posts, buys, books or deletes: use confirm first, unless the order itself said to do it without asking. Then say in one short sentence what you did.)');
   } });
   global.__gliderOrders = watches;
@@ -509,7 +527,7 @@ async function session({ voice, task }) {
   const titleOf = (task) => String(task).replace(/\s+/g, ' ').slice(0, 70);
   const pushTasks = () => {
     const list = [
-      ...agent.queue.map((q, i) => ({ id: `q${i}`, kind: 'queue', title: `Heard: ${titleOf(q)}`, state: 'running' })),
+      ...agent.queue.map((q, i) => ({ id: `q${i}`, kind: 'queue', title: `Heard: ${titleOf(q.text)}`, state: 'running' })),
       ...[...workers.running.values()].map((j) => ({ id: `c${j.id}`, kind: j.mode, title: titleOf(j.task), state: 'running' })),
       ...[...watches.list.values()].map((w) => ({ id: `w${w.id}`, kind: 'watch', title: `Watching for ${w.what}`, state: 'running' })),
       ...recent.values(),
@@ -535,11 +553,55 @@ async function session({ voice, task }) {
       console.log(`   ↕︎ scrolling ${speed} until you speak or press Esc`);
       return { ok: true };
     },
-    stop(quiet) { if (!this.timer) return false; clearInterval(this.timer); this.timer = null; if (!quiet) console.log('   ↕︎ scrolling stopped'); return true; },
+    stop(quiet) { autonext.stop(); if (!this.timer) return false; clearInterval(this.timer); this.timer = null; if (!quiet) console.log('   ↕︎ scrolling stopped'); return true; },
   };
+  // "Next one when it ends" on YouTube Shorts and the like: watches the video's own progress bar, on this Mac, and
+  // presses "Next video" when it starts over. Until you say stop, ask for something else, press Esc Esc or leave the page.
+  const autonext = {
+    timer: null,
+    async read() {
+      const r = await h.request('look', { max: 400, keep_refs: true });
+      const bars = [...String(r.tree || '').matchAll(/Slider "[^"]*(?:seek|progress)[^"]*"[^\n]*?value="(\d+(?:\.\d+)?)/gi)].map((m) => +m[1]);
+      return { page: String(r.page || ''), at: bars.length ? Math.max(...bars) : null };
+    },
+    async start() {
+      autoscroll.stop(true);
+      const first = await this.read();
+      if (!SHORTS.test(first.page)) return { error: 'this only works on a page of short videos (YouTube Shorts, Reels). Open one first' };
+      if (first.at === null) return { error: 'this page does not show how far the video is, so I can\'t tell when it ends' };
+      let page = first.page, top = first.at, misses = 0;
+      const mine = this.timer = {};
+      console.log('   ⏭  next video whenever one ends, until you say stop');
+      (async () => {
+        while (this.timer === mine) {
+          await new Promise((r) => setTimeout(r, 350));
+          const now = await this.read().catch(() => null);
+          if (this.timer !== mine) return;
+          if (!now || !SHORTS.test(now.page)) { if (++misses > 5) { this.stop(); return; } continue; }
+          misses = 0;
+          if (now.page !== page) { page = now.page; top = now.at ?? 0; continue; }   // you moved on yourself
+          if (now.at === null) continue;
+          if (now.at < top - 40 && top >= 70) {   // it started over: that was the end
+            top = 0;
+            const t = await h.request('find', { label: 'Next video', timeout: 1 }, 4000).catch(() => null);
+            if (this.timer !== mine) return;
+            await (t ? h.request('click', { ref: t.ref }) : h.request('key', { combo: 'down' })).catch(() => {});
+            console.log('   ⏭  next video');
+          } else top = Math.max(top, now.at);
+        }
+      })();
+      return { ok: true };
+    },
+    stop() { if (!this.timer) return false; this.timer = null; console.log('   ⏭  stopped'); return true; },
+  };
+  autoscroll.next = autonext;
+  agent.onAct = () => autonext.stop();   // Glider is doing something else now
+  const SHORTS = /\/(?:shorts|reels?)\b/i;
   global.__gliderCalls = {
-    autoscroll: (a) => autoscroll.start(a),
-    updates: () => agent.takeUpdates(),
+    ...global.__gliderCalls,   // the agent's gate
+    autonext: () => autonext.start(),
+    // Shorts don't scroll, they flip: "keep scrolling" there means the next one each time.
+    autoscroll: async (a) => { const n = await autonext.read().catch(() => null); return n && SHORTS.test(n.page) && n.at !== null ? autonext.start() : autoscroll.start(a); },
     watch: async (a) => {
       const r = await watches.add({ ...a, said: a.said || agent.prevSaid?.text || '' }); pushTasks();
       const w = watches.list.get(r.id);
@@ -589,7 +651,7 @@ async function session({ voice, task }) {
       return;
     }
     if (e.action !== 'cancel_task' || !e.id) return;
-    if (e.id.startsWith('q')) { const [q] = agent.queue.splice(Number(e.id.slice(1)), 1); if (q) console.log(`   ⏳ removed from the queue: “${q}”`); }
+    if (e.id.startsWith('q')) { const q = agent.unqueue(Number(e.id.slice(1))); if (q) console.log(`   ⏳ removed: “${q.text}”`); }
     else if (e.id.startsWith('w')) { watches.cancel(e.id.slice(1)); console.log(`👁  watch ${e.id} cancelled from the island`); }
     else if (e.id.startsWith('c') && workers.cancel(e.id.slice(1))) console.log(`🛠  task ${e.id} cancelled from the island`);
     pushTasks();
@@ -619,20 +681,11 @@ async function session({ voice, task }) {
     // Your requests contain your own words ("search", "toys", "open"): only a near-complete match is an echo.
     return said.length >= 2 ? hits / said.length >= 0.8 : (hits === 1 && !isCommand(text));
   };
-  // (Unused now: guessing from the words dropped real requests.) Does this sound like a request to Glider?
-  const LEAD = /^(?:(?:yes|yeah|yep|ok(?:ay)?|now|and|so|also|then|hey|please|um+|uh+|glider|hey glider|right|well|actually)[,.!]?\s+)+/i;
-  const VERBS = /^(open|close|quit|play|pause|resume|stop|start|search|google|find|look|scroll|click|tap|press|select|go|show|put|move|snap|send|type|write|delete|remove|copy|paste|save|make|turn|mute|unmute|skip|next|previous|back|forward|reload|refresh|zoom|switch|full ?screen|maximi[sz]e|minimi[sz]e|tell|give|take|read|summari[sz]e|explain|translate|add|create|set|remind|watch|keep|continue|undo|redo|fix|check|run|call|message|reply|share|download|upload|bring|hide|lower|raise|increase|decrease|volume|like|subscribe|what'?s on|cancel|wait|no|not|nope|wrong|the (?:first|second|third|other|next|last|top|bottom)|that one|this one|i (?:said|meant|want|wanted|need)|let'?s|can you|could you|would you|will you|kholo|band|chalao|dikhao|karo|lagao|hatao)\b/i;
-  const addressedToGlider = (text) => {
-    const t = String(text).trim().replace(LEAD, '');
-    // Questions about what's on screen ("what is the latest video", "who is this") also count.
-    const asks = /^(what|what's|whats|who|who's|how|why|when|where|which|is|are|does|did|do|kya|kaun|kaise|kitna)\b/i.test(t) && /\b(this|that|it|video|videos|channel|song|page|tab|screen|window|my|me|you|latest|newest|last)\b/i.test(t);
-    return asks || VERBS.test(t) || /\bglider\b/i.test(text) || /\b(can|could|would|will) you\b/i.test(text) || /\b(karo|kholo|chalao|dikhao|do na)\s*[.?!]*$/i.test(t) || isCommand(text);
-  };
   // ---- Dictation into the Claude app, for vibe coding: "tell Claude: add a dark mode" types YOUR words, exactly
   // as heard, into Claude's message box; "send" sends them. Claude-the-agent never decides what goes in there
   // (so a page or video can't steer Glider into prompting Claude), and nothing is sent without your "send".
   const CLAUDE_WORD = '(?:claude|cloud|clod|clawed|cloudy|clyde|claud)';
-  const DICTATE = new RegExp(`^(?:(?:hey|ok(?:ay)?|now|and|also|so)[,\\s]+)*(?:tell|ask|say to|write to|message|type (?:in|into|to)|dictate (?:to|into)?)\\s+(?:the\\s+)?${CLAUDE_WORD}(?:\\s+app)?\\s*(?:to\\b|that\\b|[:,\\-–])?\\s*(.+)$`, 'i');
+  const DICTATE = new RegExp(`^(?:(?:hey|ok(?:ay)?|now|and|also|so)[,\\s]+)*(?:tell|ask|say to|write to|message|type (?:in|into|to)|dictate (?:to|into)?)\\s+(?:the\\s+)?${CLAUDE_WORD}(?:\\s+app)?(?!\\s+(?:team|storage|computing|provider|account|server|service|platform|drive|console|run|function)s?\\b)\\s*(?:to\\b|that\\b|[:,\\-–])?\\s*(.+)$`, 'i');
   const SEND_IT = /^(?:ok(?:ay)?[,\s]+)?(?:send|send it|send that|send this|submit|submit it|bhejo|bhej do|send kar do)(?:\s+(?:now|please|to claude))?[.!]*$/i;
   let dictated = 0;   // when you last dictated something that is still unsent
   const dictation = async (text) => {
@@ -656,62 +709,78 @@ async function session({ voice, task }) {
     h.request('island', { phase: 'done', text: 'Typed into Claude. Say “send” to send it.' }).catch(() => {});
     return true;
   };
-  const send = async (text, extra = '') => {
-    // Speech that matches what the Mac itself just played (a video, music) is the video, not you: dropped here
-    // with no model call. Nothing is guessed from the words alone, so your own sentences always get through.
-    // "Continue" after you took over: pick the paused task up from where the screen is now.
-    if (pausedTask && Date.now() - pausedTask.at < 3 * 60e3 && pausedTask.text
-        && /^(?:(?:ok(?:ay)?|now|yes|alright)[,\s]+)?(?:continue|carry on|go on|resume|keep going|go ahead|you can continue|continue karo|chalo)(?:\s+(?:now|please|it|the task))*[.!]*$/i.test(text.trim())) {
-      const t = pausedTask.text; pausedTask = null;
-      console.log(`▶️  continuing: “${t}”`);
-      agent.say(`(I took over for a moment and may have changed things; look at the screen as it is now and finish this from there, without redoing finished steps) ${t}`);
-      return;
-    }
+  const CONTINUE = /^(?:(?:ok(?:ay)?|now|yes|alright)[,\s]+)?(?:continue|carry on|go on|resume|keep going|go ahead|you can continue|continue karo|chalo)(?:\s+(?:now|please|it|the task))*[.!]*$/i;
+  const QUIT = /^(?:(?:ok(?:ay)?|please|hey)[,\s]+)*(?:quit|close|exit|shut down|turn off|stop running|band karo)\s+(?:the\s+)?glider(?:\s+(?:app|now|please|completely))*[.!]*$/i;
+  const LIST_ORDERS = /^(?:what (?:are|r) you (?:watching|keeping an eye on)|what(?:'s| is) on (?:watch|your list)|(?:list|show) (?:my |the )?(?:standing )?orders|kya dekh rahe ho)$/;
+  const DROP_ORDERS = /^(?:(?:ok(?:ay)?|please)[,\s]+)?(?:stop watching(?: everything| all| it| that)?|cancel (?:all )?(?:the )?(?:standing )?orders|cancel (?:all )?(?:the )?watch(?:es)?|forget (?:all )?(?:the )?orders|dekhna band karo)$/;
+  const said = (text) => text.trim().toLowerCase().replace(/[.!?]+$/, '');
+  const paused = () => !!(pausedTask && Date.now() - pausedTask.at < 3 * 60e3 && pausedTask.text);
+  /** Will Claude handle this, or something in here? (So a paused sentence isn't sent to Claude for nothing.) */
+  const forClaude = (text) => { const t = text.trim(); return !(SEND_IT.test(t) || DICTATE.test(t) || QUIT.test(t) || CONTINUE.test(t) || isOwnVoice(t) || LIST_ORDERS.test(said(t)) || DROP_ORDERS.test(said(t)) || require('../src/features').routines.match(t)); };
+  /** A finished request. started: Claude is already thinking about exactly these words; note: extra facts for Claude. */
+  const send = async (text, { note = '', started = false } = {}) => {
     if (isOwnVoice(text)) {
+      agent.dropProvisional();
       console.log(`   (that was my own voice: ignored “${text}”)`);
       return;
     }
+    // Speech that matches what the Mac itself just played (a video, music) is the video, not you: dropped here
+    // with no model call. Nothing is guessed from the words alone, so your own sentences always get through.
     if (await isEcho(text)) {
+      agent.dropProvisional();
       console.log(`   (that was the video/audio playing: ignored “${text}”)`);
       h.request('island', { phase: agent.busy ? 'working' : 'listening' }).catch(() => {});
       return;
     }
     h.request('island', { hide_bubble: true }).catch(() => {});   // you answered or moved on: the question card goes
-    if (await dictation(text)) return;
-    if (/^(?:(?:ok(?:ay)?|please|hey)[,\s]+)*(?:quit|close|exit|shut down|turn off|stop running|band karo)\s+(?:the\s+)?glider(?:\s+(?:app|now|please|completely))*[.!]*$/i.test(text.trim())) {
+    if (started && agent.turn?.provisional) { dictated = 0; agent.commit(); return; }
+    // "Continue" after you took over: pick the paused task up from where the screen is now.
+    if (paused() && CONTINUE.test(text.trim())) {
+      const t = pausedTask.text; pausedTask = null;
+      agent.dropProvisional();
+      console.log(`▶️  continuing: “${t}”`);
+      agent.say(t, { note: '[The user took over for a moment and may have changed things. Finish this request from where the screen is now, without redoing finished steps.]' });
+      return;
+    }
+    if (await dictation(text)) { agent.dropProvisional(); return; }
+    dictated = 0;   // anything else in between: a later "send it" is about that, not about the old dictation
+    if (QUIT.test(text.trim())) {
       console.log('👋  Closing Glider (you asked). Start it again with: glider start');
       return cleanup();
     }
     // Standing orders by voice, no model: "what are you watching", "stop watching", "cancel all orders".
     {
-      const t = text.trim().toLowerCase().replace(/[.!?]+$/, '');
-      if (/^(?:what (?:are|r) you (?:watching|keeping an eye on)|what(?:'s| is) on (?:watch|your list)|(?:list|show) (?:my |the )?(?:standing )?orders|kya dekh rahe ho)$/.test(t)) {
+      const t = said(text);
+      if (LIST_ORDERS.test(t)) {
         const list = watches.status();
         const msg = list.length ? `Watching ${list.length}: ${list.map((x) => x.replace(/^#\d+ /, '')).join('; ')}.` : 'Nothing right now.';
         console.log(`👁  ${msg}`); h.request('island', { phase: 'done', text: `👁 ${msg}` }).catch(() => {});
         if (speak) h.request('speak', { text: msg, lang: languages()[0] }).catch(() => {});
         return;
       }
-      if (/^(?:(?:ok(?:ay)?|please)[,\s]+)?(?:stop watching(?: everything| all| it| that)?|cancel (?:all )?(?:the )?(?:standing )?orders|cancel (?:all )?(?:the )?watch(?:es)?|forget (?:all )?(?:the )?orders|dekhna band karo)$/.test(t)) {
+      if (DROP_ORDERS.test(t)) {
         const r = watches.cancel('all'); pushTasks();
         const msg = r.cancelled ? `Stopped ${r.cancelled === 1 ? 'the standing order' : `all ${r.cancelled} standing orders`}.` : 'I was not watching anything.';
         console.log(`👁  ${msg}`); h.request('island', { phase: 'done', text: msg }).catch(() => {});
         return;
       }
     }
-    if (instant && !agent.busy) {
+    const waiting = agent.asked && Date.now() - agent.asked < 90e3;   // Glider just asked something: this is the answer
+    if (instant && !waiting && (!agent.busy || agent.turn.provisional || agent.turn.interrupted)) {
       try {
         const r = await instant.handle(text);
-        if (r) {
-          agent.screenPeek = null;   // the screen just changed
-          agent.noteDone(`"${text}" → ${r.label}`);
-          console.log(`⚡ ${r.label} (${r.ms} ms, no model)`);
-          h.request('island', { phase: 'done', text: `⚡ ${r.label}` }).catch(() => {});
-          return;
-        }
+        if (r?.stuck) note = [note, `[${r.stuck}]`].filter(Boolean).join('\n');
+        else if (r) { agent.dropProvisional(); didInstant(text, r); return; }
       } catch (e) { console.log(`   (instant command failed: ${e.message}; asking Claude)`); }
     }
-    agent.say(text + extra);
+    agent.say(text, { note });
+  };
+  const didInstant = (text, r) => {
+    agent.screenPeek = null;   // the screen just changed
+    if (!/volume|loud|quiet|mute|scrolling/i.test(r.label)) autonext.stop();
+    agent.noteDone(`"${text}" → ${r.label}`);
+    console.log(`⚡ ${r.label} (${r.ms} ms, no model)`);
+    h.request('island', { phase: 'done', text: `⚡ ${r.label}` }).catch(() => {});
   };
 
   let closing = false;
@@ -751,7 +820,7 @@ async function session({ voice, task }) {
   });
   h.on('user_input', (e) => {
     // A click means you are taking over; just moving the mouse does not.
-    if (!takeover || !agent.busy || e.kind !== 'click' || agent.turn?.interrupted || e.bg) return;   // working in the background: your clicks are yours
+    if (!takeover || !agent.busy || e.kind !== 'click' || agent.turn?.interrupted || agent.turn?.provisional || e.bg) return;   // working in the background: your clicks are yours
     // You're driving now: Glider stops and never picks the task back up by itself. Say "continue" to resume.
     pausedTask = { text: agent.prevSaid?.text || '', at: Date.now() };
     agent.abort();
@@ -784,109 +853,22 @@ async function session({ voice, task }) {
     if (opts.stt === 'whisper' && !(whisper.status().binary && whisper.status().model)) {
       console.error('Whisper is not installed yet. Run: glider whisper-setup   (or use --stt apple)'); process.exit(1);
     }
-    // A sentence that stops mid-thought ("arrange those 4 tabs in a…", "open the") is held briefly and
-    // joined with what comes next, instead of being sent half-finished.
-    const INCOMPLETE = /(\.\.\.|…|,|\b(and|or|but|in|on|at|to|for|with|a|an|the|my|of|from|into|then|so|like|is|are|ki|ke|ka|aur|ko|se|mein|par|ya|go ?to|open|search(?: for)?|type|write|play|find|show me|put|move|can you|could you|would you|will you|can u|please|i want(?: you)?(?: to)?|i need(?: you)?(?: to)?|let'?s|now|also|just|kya|zara)[.,?]?)$/i;
-    let held = null;
-    // Act while you are still talking: when the live words already form a complete instant command and
-    // you pause for a moment, run it now instead of waiting for the end of the sentence.
-    const { match: instantMatch, normalize: norm } = require('../src/instant');
-    let early = null, earlyTimer = null;
-    // Read the front window while you are still talking, so a request about the screen ("click the first one")
-    // can act at once instead of spending a round trip on looking. Same privacy filtering as Claude's own look.
+    const { match: instantMatch } = require('../src/instant');
+    const ears = new (require('../src/ears').Ears)({ agent, instant, match: instantMatch, isCommand, autoscroll, send, canThink: forClaude, paused,
+      log: (t) => console.log(t), island: (p) => h.request('island', p).catch(() => {}),
+      onInstant: (t, r) => { console.log(`🗣  "${t}"  (live, before you finished)`); didInstant(t, r); } });
+    // Read the front window while you are still talking, so the request can go out the moment you stop.
+    // Same privacy filtering as Claude's own look.
     let peeking = false, lastPeek = 0;
-    h.on('partial', () => {
+    h.on('partial', (e) => {
+      ears.partial(e.text, { act: !useWhisper });
       if (peeking || Date.now() - lastPeek < 1200 || agent.busy) return;
       peeking = true; lastPeek = Date.now();
-      h.request('look', { max: 90 }).then((r) => {
-        if (r && r.tree && !r.protected) agent.setScreenPeek(require('../src/mcp').redact(String(r.tree)));
+      h.request('look', { max: require('../src/agent').SCREEN_MAX }).then((r) => {
+        if (r && r.tree && !r.page_missing) agent.setScreenPeek(require('../src/redact').redact(String(r.tree)));
       }).catch(() => {}).finally(() => { peeking = false; });
     });
-    if (!useWhisper && instant) h.on('partial', (e) => {
-      clearTimeout(earlyTimer);
-      const t = (e.text || '').trim();
-      if (early && Date.now() - early.at > 8000) early = null;   // its sentence never finished; don't block the next one
-      if (early || held || agent.busy || !t || INCOMPLETE.test(t)) return;
-      if (!instantMatch(t)) {
-        // Not a quick command: if you pause mid-way with a full-sounding request, start Claude on it now.
-        // If you then keep talking, the rest joins the same request ("continuing what I just said").
-        if (t.split(/\s+/).length < 3) return;
-        earlyTimer = setTimeout(() => {
-          if (early || agent.busy) return;
-          early = { text: t, at: Date.now(), kind: 'claude' };
-          console.log(`🗣  "${t}"  (sent while you finished talking)`);
-          send(t);
-        }, 450);
-        return;
-      }
-      earlyTimer = setTimeout(async () => {
-        if (early || agent.busy) return;
-        early = { text: t, at: Date.now() };
-        try {
-          const r = await instant.handle(t);
-          if (r) { agent.noteDone(`"${t}" → ${r.label}`); console.log(`🗣  "${t}"  (live, before you finished)\n⚡ ${r.label} (${r.ms} ms, no model)`); h.request('island', { phase: 'done', text: `⚡ ${r.label}` }).catch(() => {}); }
-          else early = null;
-        } catch { early = null; }
-      }, 350);
-    });
-    // Two recognitions of the same sentence: same length (±1 word) and the same words, ignoring small
-    // differences inside a word ("scroll" / "roll").
-    const sameWords = (a, b) => {
-      const A = norm(a).split(' ').filter(Boolean), B = norm(b).split(' ').filter(Boolean);
-      if (!A.length || !B.length || Math.abs(A.length - B.length) > 1) return false;
-      const near = (x, y) => x === y || (x.length > 3 && y.length > 3 && (x.endsWith(y) || y.endsWith(x)));
-      // Every word of the shorter one must have a near twin in the other: "left" vs "right" is a different request.
-      const [S, L] = A.length <= B.length ? [A, B] : [B, A];
-      return S.every((w) => L.some((v) => near(w, v)));
-    };
-    const heard = (e) => {
-      let text = e.text.trim();
-      clearTimeout(earlyTimer);
-      // While auto-scrolling: "stop" just stops, "slower"/"faster" adjust it; anything else stops it and goes on.
-      // The finished version of the sentence that started the scroll ("scroll slowly") must not stop it.
-      const startedIt = early && early.kind !== 'claude' && (norm(text).startsWith(norm(early.text)) || norm(early.text).startsWith(norm(text)) || sameWords(text, early.text));
-      if (autoscroll.timer && !startedIt) {
-        const w = norm(text);
-        if (/^(stop|ok stop|okay stop|that'?s enough|enough|bas|ruko|stop scrolling|pause|hold on|wait)$/.test(w)) { autoscroll.stop(); h.request('island', { phase: 'done', text: 'Stopped scrolling' }).catch(() => {}); return; }
-        if (/^(slower|slow down|more slowly|slowly)$/.test(w)) { autoscroll.px = Math.max(1, Math.round(autoscroll.px / 2)); console.log('   ↕︎ slower'); return; }
-        if (/^(faster|speed up|quicker|more)$/.test(w)) { autoscroll.px = Math.min(30, autoscroll.px * 2); console.log('   ↕︎ faster'); return; }
-        autoscroll.stop();
-      }
-      if (early) {
-        // That sentence already ran (or began) while you were talking. Only send what came after it.
-        const done = norm(early.text), all = norm(text), was = early.text, kind = early.kind;
-        early = null;
-        if (all === done || done.startsWith(all) || sameWords(text, was)) return;   // the same sentence, re-recognized ("scroll slowly" → "roll slowly")
-        if (all.startsWith(done)) {
-          const rest = text.split(/\s+/).slice(was.split(/\s+/).length).join(' ').trim();
-          if (!rest || FILLER.test(rest)) return;
-          return heard({ ...e, text: rest, already: kind === 'claude' ? undefined : was });
-        }
-      }
-      if (e.already && !held) { send(text, `  [continuing; I already did "${e.already}"]`); return; }
-      if (held) { clearTimeout(held.timer); text = `${held.text} ${text}`; held = null; }
-      if (!text || FILLER.test(text)) return;
-      if (INCOMPLETE.test(text) && text.split(/\s+/).length < 40) {
-        const partial = text.replace(/(\.\.\.|…)$/, '').trim();
-        held = { text: partial, timer: setTimeout(() => { const t = held.text; held = null; heard({ text: t + '.', candidates: [] }); }, 1600) };
-        h.request('island', { phase: 'hearing', text: partial + ' …' }).catch(() => {});
-        return;
-      }
-      // A lone "yes / okay / thanks" when nothing was asked is an aside (or audio playing), not a request.
-      if (/^(yes|yeah|yep|ok|okay|sure|thanks|thank you|right|cool|nice|done|haan|han|achha)[.?!,]*$/i.test(text) && !agent.busy
-          && Date.now() - (agent.lastQuestionAt || 0) > 60000 && !pausedTask) {
-        console.log(`   (ignored “${text}”: nothing was asked)`); return;
-      }
-      if (!/\s/.test(text) && !ONE_WORD_OK.test(text) && !agent.busy && !isCommand(text)) {
-        // A lone app or site name ("Chrome", "YouTube") means open it; any other lone word is probably noise.
-        const word = text.replace(/[.!?,]/g, '');
-        if (word && require('../src/instant').match(`open ${word}`)) { send(`open ${word}`); return; }
-        console.log(`   (ignored “${text}”: sounds like background noise)`); return;
-      }
-      // When the English and Hindi recognizers disagree, Claude gets both and works out what was meant.
-      const others = (e.candidates || []).filter((c) => c.lang !== e.lang && c.text && c.text.trim() !== text);
-      send(text, others.length ? `  [${others.map((c) => `${c.lang} recognizer heard: "${c.text}"`).join('; ')}]` : '');
-    };
+    const heard = (e) => ears.utterance(e);
     h.on('utterance', heard);
     if (useWhisper) {
       whisper.sweep();
@@ -925,10 +907,6 @@ async function session({ voice, task }) {
     const wake = async () => {
       if (awake) return;
       awake = true;
-      await h.request('sysaudio', { action: 'on', locale: langs[0], transcribe: false }).catch(() => {});
-      await new Promise((r) => setTimeout(r, 400));   // a first loudness reading
-      await duck.start();   // before the chime (Glider's own sound is never captured anyway)
-      await h.request('chime', { name: 'Tink' }).catch(() => {});
       // Keep checking while awake: a video that starts later (often one Glider itself just pressed play on)
       // gets lowered within a second. Glider's own chimes and spoken replies don't count.
       const wokeAt = Date.now();
@@ -940,6 +918,10 @@ async function session({ voice, task }) {
       const r = await h.request('listen', { on: true, endpoint: useWhisper ? 0.8 : 0.7, languages: langs, vocabulary: vocab(), engine: useWhisper ? 'whisper' : 'apple', live: useWhisper && opts.liveWords });
       if (r.error) { console.log(`⚠️  ${r.error}`); awake = false; return; }
       console.log('🎙  Listening…');
+      // The microphone comes first: people start talking the moment they have double-tapped, and what they said while
+      // the volume was measured and lowered used to be lost.
+      h.request('chime', { name: 'Tink' }).catch(() => {});
+      h.request('sysaudio', { action: 'on', locale: langs[0], transcribe: false }).catch(() => {}).then(() => setTimeout(() => { if (awake) duck.start().catch(() => {}); }, 400));
       agent.warm();   // get Claude ready while you start talking
       resetIdle();
     };
@@ -951,7 +933,7 @@ async function session({ voice, task }) {
       await h.request('sysaudio', { action: 'off' }).catch(() => {});
       await h.request('listen', { on: false }).catch(() => {});
       // Chrome's page-reading mode is only on while Glider is awake or watching something for you.
-      if (!agent.busy && !(global.__gliderOrders?.needsAX?.())) await h.request('release_ax').catch(() => {});
+      if (!agent.busy && !autonext.timer && !(global.__gliderOrders?.needsAX?.())) await h.request('release_ax').catch(() => {});
       await duck.stop();
       await h.request('chime', { name: 'Pop' }).catch(() => {});
       console.log(`💤  Asleep (mic off). Double-tap ${keyName} to wake.`);

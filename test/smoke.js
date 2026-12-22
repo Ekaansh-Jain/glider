@@ -29,13 +29,10 @@ const call = async (name, args) => {
   console.log('✓ tools:', list.result.tools.map((t) => t.name).join(', '));
   for (const s of steps.length ? steps : ['basic']) {
     if (s === 'basic') {
-      await call('show_text', { text: '🧪 Glider smoke test: drawing a circle, box and arrow' });
       await call('point', { x: 400, y: 400, kind: 'circle', text: 'circle', ttl: 4 });
       await call('point', { x: 700, y: 400, kind: 'box', text: 'box', ttl: 4 });
       await call('point', { x: 1000, y: 400, kind: 'arrow', text: 'arrow', ttl: 4 });
-      await call('confirm', { message: 'finish the smoke test', seconds: 2 });
-      await call('clear_marks', {});
-      await call('show_text', { text: '' });
+      await call('point', { clear: true });
     } else if (s === 'look') {
       await call('look', {});
       await call('look', { image: true });

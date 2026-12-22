@@ -12,6 +12,7 @@ function normalize(text) {
   let t = String(text).toLowerCase().replace(/[“”"',!?।]|\.(?!\w)/g, ' ').replace(/\s+/g, ' ').trim();
   for (let i = 0; i < 4; i++) {
     t = t.replace(/^(hey |ok |okay |yo )?(glider|claude) /, '')
+      .replace(/^(?:yes|yeah|i said|no i said) (?=\S+ ?\S*)/, '')
       .replace(/^(please |kindly |can you |could you |would you |will you |just |now |and |so |quickly |go ahead and |i want to |i wanna |i'd like to |i would like to |let's |lets |let us |try to )/, '')
       .replace(/ (please|now|for me|karo|kar do|kardo|zara|real quick|quickly|right now|thanks|thank you)$/, '')
       .trim();
@@ -71,6 +72,8 @@ const KNOWN_SITES = {
   drive: 'https://drive.google.com/', 'google docs': 'https://docs.google.com/', calendar: 'https://calendar.google.com/',
   'google calendar': 'https://calendar.google.com/', wikipedia: 'https://www.wikipedia.org/', 'stack overflow': 'https://stackoverflow.com/',
   stackoverflow: 'https://stackoverflow.com/', 'whatsapp web': 'https://web.whatsapp.com/', hotstar: 'https://www.hotstar.com/',
+  'google sheets': 'https://sheets.google.com/', 'google slides': 'https://slides.google.com/', 'google meet': 'https://meet.google.com/',
+  'google photos': 'https://photos.google.com/', 'google translate': 'https://translate.google.com/', 'google keep': 'https://keep.google.com/', 'google news': 'https://news.google.com/',
   'prime video': 'https://www.primevideo.com/', notion: 'https://www.notion.so/', figma: 'https://www.figma.com/',
 };
 /** A URL for a site name or a domain ("github.com"), or null. */
@@ -83,45 +86,57 @@ function siteUrl(name) {
 
 /** Each rule: regex on the normalized text → steps (same format as the act tool) and a short label. */
 const RULES = [
-  [/^(scroll )?(down|neeche|niche)( scroll)?( (a lot|more|a bit))?$|^scroll down.*$|^page down$/, (m, t) => ({ steps: [{ do: 'scroll', dy: /a lot|page/.test(t) ? 1200 : 500 }], label: 'Scrolled down' })],
-  [/^(scroll )?(up|upar|oopar)( scroll)?( (a lot|more|a bit))?$|^scroll up.*$|^page up$/, (m, t) => ({ steps: [{ do: 'scroll', dy: /a lot|page/.test(t) ? -1200 : -500 }], label: 'Scrolled up' })],
+  [/^(?:scroll )?(?:down|neeche|niche)(?: scroll)?(?: (a lot|more|a bit|a little|further|a page|one page|fast))?$|^page down$/, (m, t) => ({ steps: [{ do: 'scroll', dy: /a lot|page/.test(t) ? 1200 : 500 }], label: 'Scrolled down', harmless: true })],
+  [/^(?:scroll )?(?:up|upar|oopar)(?: scroll)?(?: (a lot|more|a bit|a little|further|a page|one page|fast))?$|^page up$/, (m, t) => ({ steps: [{ do: 'scroll', dy: /a lot|page/.test(t) ? -1200 : -500 }], label: 'Scrolled up', harmless: true })],
   // Bare "top" / "bottom" are ambiguous (page or window?): they need a verb or "of the page", or the window context below.
-  [/^(go |scroll )(to )?(the )?(top|very top)( of (the )?page)?$|^(the )?top of (the )?page$/, () => ({ steps: [{ do: 'key', combo: 'cmd+up' }], label: 'Top of page' })],
-  [/^(go |scroll )(to )?(the )?(bottom|end)( of (the )?page)?$|^(the )?(bottom|end) of (the )?page$/, () => ({ steps: [{ do: 'key', combo: 'cmd+down' }], label: 'Bottom of page' })],
+  [/^(go |scroll )(to )?(the )?(top|very top)( of (the )?page)?$|^(the )?top of (the )?page$/, () => ({ steps: [{ do: 'key', combo: 'cmd+up' }], label: 'Top of page', harmless: true })],
+  [/^(go |scroll )(to )?(the )?(bottom|end)( of (the )?page)?$|^(the )?(bottom|end) of (the )?page$/, () => ({ steps: [{ do: 'key', combo: 'cmd+down' }], label: 'Bottom of page', harmless: true })],
   // "keep scrolling (slowly) until I say stop": one smooth scroll that runs until you speak or press Esc.
   [/^(?:(?:keep|continue|start|auto) ?scroll(?:ing)?|scroll (?:continuously|slowly|nonstop|automatically))(?: (down|up))?(?: (slowly|slow|fast|faster|quickly))?(?: (?:until|till) i (?:say|tell you)(?: to)? stop)?$/,
-    (m) => ({ autoscroll: { dir: m[1] === 'up' ? -1 : 1, speed: /slow/.test(m[0]) ? 'slow' : /fast|quick/.test(m[0]) ? 'fast' : 'normal' }, label: `Scrolling${/slow/.test(m[0]) ? ' slowly' : ''} (say stop)` })],
+    (m) => ({ autoscroll: { dir: m[1] === 'up' ? -1 : 1, speed: /slow/.test(m[0]) ? 'slow' : /fast|quick/.test(m[0]) ? 'fast' : 'normal' }, label: `Scrolling${/slow/.test(m[0]) ? ' slowly' : ''} (say stop)`, harmless: true })],
   [/^(go )?back$|^peeche( jao)?$|^previous page$/, () => ({ steps: [{ do: 'key', combo: 'cmd+[' }], label: 'Back', browser: true })],
   [/^(go )?forward$|^aage( jao)?$/, () => ({ steps: [{ do: 'key', combo: 'cmd+]' }], label: 'Forward', browser: true })],
-  [/^(go to |switch to )?(the )?next tab$|^agla tab$/, () => ({ steps: [{ do: 'key', combo: 'ctrl+tab' }], label: 'Next tab' })],
-  [/^(go to |switch to )?(the )?(previous|last) tab$|^pichla tab$/, () => ({ steps: [{ do: 'key', combo: 'ctrl+shift+tab' }], label: 'Previous tab' })],
+  [/^(go to |switch to )?(the )?next tab$|^agla tab$/, () => ({ steps: [{ do: 'key', combo: 'ctrl+tab' }], label: 'Next tab', harmless: true })],
+  [/^(go to |switch to )?(the )?previous tab$|^pichla tab$/, () => ({ steps: [{ do: 'key', combo: 'ctrl+shift+tab' }], label: 'Previous tab', harmless: true })],
   [/^(open )?(a )?new tab$|^naya tab( kholo)?$/, () => ({ steps: [{ do: 'key', combo: 'cmd+t' }], label: 'New tab', browser: true })],
   [/^close (this |the )?tab$|^tab band( karo)?$/, () => ({ steps: [{ do: 'key', combo: 'cmd+w' }], label: 'Closed tab', browser: true })],
   [/^(reopen|restore) (the )?(last |closed )*tab$/, () => ({ steps: [{ do: 'key', combo: 'cmd+shift+t' }], label: 'Reopened tab', browser: true })],
   [/^(reload|refresh)( (the |this )?page)?$/, () => ({ steps: [{ do: 'key', combo: 'cmd+r' }], label: 'Reloaded', browser: true })],
-  [/^zoom in$/, () => ({ steps: [{ do: 'key', combo: 'cmd+=' }], label: 'Zoomed in' })],
-  [/^zoom out$/, () => ({ steps: [{ do: 'key', combo: 'cmd+-' }], label: 'Zoomed out' })],
-  [/^(reset zoom|actual size)$/, () => ({ steps: [{ do: 'key', combo: 'cmd+0' }], label: 'Zoom reset' })],
+  [/^zoom in$/, () => ({ steps: [{ do: 'key', combo: 'cmd+=' }], label: 'Zoomed in', harmless: true })],
+  [/^zoom out$/, () => ({ steps: [{ do: 'key', combo: 'cmd+-' }], label: 'Zoomed out', harmless: true })],
+  [/^(reset zoom|actual size)$/, () => ({ steps: [{ do: 'key', combo: 'cmd+0' }], label: 'Zoom reset', harmless: true })],
   [/^undo( that)?$/, () => ({ steps: [{ do: 'key', combo: 'cmd+z' }], label: 'Undo' })],
   [/^redo( that)?$/, () => ({ steps: [{ do: 'key', combo: 'cmd+shift+z' }], label: 'Redo' })],
   [/^select all$/, () => ({ steps: [{ do: 'key', combo: 'cmd+a' }], label: 'Selected all' })],
   [/^(copy|copy that|copy this)$/, () => ({ steps: [{ do: 'key', combo: 'cmd+c' }], label: 'Copied' })],
   [/^(paste|paste it|paste that)$/, () => ({ steps: [{ do: 'key', combo: 'cmd+v' }], label: 'Pasted' })],
   [/^(find|search) (on |in )?(this |the )?page$/, () => ({ steps: [{ do: 'key', combo: 'cmd+f' }], label: 'Find', browser: true })],
-  [/^(go )?full ?screen$/, () => ({ steps: [{ do: 'key', combo: 'ctrl+cmd+f' }], label: 'Full screen' })],
+  [/^(go )?full ?screen$/, () => ({ steps: [{ do: 'key', combo: 'ctrl+cmd+f' }], label: 'Full screen', notBrowser: true })],
   [/^new window$/, () => ({ steps: [{ do: 'key', combo: 'cmd+n' }], label: 'New window' })],
   // "put it on the left", "move this window to the bottom right", "isko left mein karo"
-  [/^(?:put|move|snap|send|open|place|keep) (?:it|this|that|the window|this window|that window|chrome|it back) (?:on|to|at|in)? ?(?:the )?(left|right|top|bottom|top left|top right|bottom left|bottom right)(?: (?:side|half|corner))?(?: again)?$/,
-    (m) => ({ windows: { action: 'arrange', layout: m[1].replace(' ', '-'), limit: 1 }, label: `Moved to the ${m[1]}` })],
-  [/^(maximi[sz]e|make it (big|bigger|full))( (this|the) window)?$/, () => ({ windows: { action: 'arrange', layout: 'maximize', limit: 1 }, label: 'Maximized' })],
+  [/^(?:put|move|snap|send|place|keep) (.+?) (?:on|to|at|in)? ?(?:the )?(left|right|top|bottom|top left|top right|bottom left|bottom right)(?: (?:side|half|corner))?(?: again)?$/, (m) => {
+    const what = m[1].replace(/^(?:the|this|that|my) /, ''), layout = m[2].replace(' ', '-'), label = `Moved to the ${m[2]}`;
+    if (/^(?:window|window back)$/.test(what)) return { windows: { action: 'arrange', layout, limit: 1 }, label };
+    // "it", "this": a window only if one was just moved. On a slide or a canvas it is something else.
+    if (/^(?:it|this|that|it back)$/.test(m[1])) return { windows: { action: 'arrange', layout, limit: 1 }, label, afterWindow: true };
+    const app = findApp(what, true);
+    return app ? { windows: { action: 'arrange', layout, apps: [app], limit: 1 }, label: `Moved ${app} to the ${m[2]}` } : null;
+  }],
+  [/^maximi[sz]e(?: (?:it|this|(?:this |the )?window))?$|^make (?:this|the) window (?:big|bigger|full)$/, () => ({ windows: { action: 'arrange', layout: 'maximize', limit: 1 }, label: 'Maximized' })],
+  [/^make it (?:big|bigger|full)$/, () => ({ windows: { action: 'arrange', layout: 'maximize', limit: 1 }, label: 'Maximized', afterWindow: true })],
   [/^(put (them |these |windows )?)?side by side$|^split (the )?screen$/, () => ({ windows: { action: 'arrange', layout: 'columns', limit: 2 }, label: 'Side by side' })],
-  [/^(volume|sound) up$|^louder$/, () => ({ volume: +12, label: 'Volume up' })],
-  [/^(volume|sound) down$|^(quieter|softer)$/, () => ({ volume: -12, label: 'Volume down' })],
+  [/^(volume|sound) up$|^louder$/, () => ({ volume: +12, label: 'Volume up', harmless: true })],
+  [/^(volume|sound) down$|^(quieter|softer)$/, () => ({ volume: -12, label: 'Volume down', harmless: true })],
   [/^(mute|unmute)$/, (m) => ({ mute: m[1] === 'mute', label: m[1] === 'mute' ? 'Muted' : 'Unmuted' })],
   // search youtube for X / search X on youtube / youtube pe X search karo / google X
   [new RegExp(`^search (${SITES}) for (.+)$`), (m) => ({ steps: [{ do: 'search', site: site(m[1]), text: m[2] }], label: `Searching ${m[1]}` })],
   [new RegExp(`^search (?:for )?(.+?) on (${SITES})$`), (m) => ({ steps: [{ do: 'search', site: site(m[2]), text: m[1] }], label: `Searching ${m[2]}` })],
   [new RegExp(`^(${SITES}) (?:pe|par|mein) (.+?) (?:search|dhundo|chalao)(?: karo)?$`), (m) => ({ steps: [{ do: 'search', site: site(m[1]), text: m[2] }], label: `Searching ${m[1]}` })],
+  // "google docs", "google chrome": a thing with that name, not a search for "docs".
+  [/^(google .+)$/, (m) => {
+    const url = siteUrl(m[1]); if (url) return { steps: [{ do: 'open_url', text: url }], label: `Opened ${m[1]}` };
+    const app = findApp(m[1], true); return app ? { steps: [{ do: 'focus_app', name: app }], label: `Opened ${app}` } : null;
+  }],
   [/^google (.+)$/, (m) => ({ steps: [{ do: 'search', site: 'google', text: m[1] }], label: 'Searching Google' })],
   // "open a chrome tab", "new tab in safari": that browser, then a new tab.
   [new RegExp(`^(?:open |start )?(?:a )?(?:new )?(${BROWSERS}) tab$|^(?:open |start )?(?:a )?new tab (?:in|on) (${BROWSERS})$`), (m) => {
@@ -132,7 +147,7 @@ const RULES = [
   [new RegExp(`^(?:open|go to) (${SITES}) and (?:search|look) (?:for )?(.+)$`), (m) => ({ steps: [{ do: 'search', site: site(m[1]), text: m[2] }], label: `Searching ${m[1]}` })],
   // "open youtube", "go to github.com", "open gmail in chrome": a website, unless an app by that name is installed.
   [new RegExp(`^(?:open|go to|visit|launch) (?:the )?([a-z0-9. -]+?)(?: website| site| dot com)?(?: (?:in|on) (${BROWSERS}))?$`), (m) => {
-    if (!m[2] && findApp(m[1])) return null;   // an installed app wins; the next rule opens it
+    if (!m[2] && findApp(m[1], true)) return null;   // an installed app wins; the next rule opens it
     const url = siteUrl(m[1]);
     if (!url) return null;
     const step = { do: 'open_url', text: url };
@@ -140,8 +155,8 @@ const RULES = [
     return { steps: [step], label: `Opened ${url.replace(/^https:\/\/(www\.)?/, '').replace(/\/$/, '')}` };
   }],
   // open / switch to <installed app>
-  [/^(?:open|launch|start|switch to|go to) (?:the )?(.+?)(?: app)?$|^(.+?) (?:kholo|open karo|chalao)$/, (m) => {
-    const app = findApp(m[1] || m[2]);
+  [/^(?:open|launch|start|switch to|go to|shift to|move to) (?:the )?(.+?)(?: app| window)?$|^(.+?) (?:kholo|open karo|chalao)$/, (m) => {
+    const app = findApp(m[1] || m[2], /\b(?:the|my|this|that) /.test(m[0]));   // "open the photo" is not Photos
     return app ? { steps: [{ do: 'focus_app', name: app }], label: `Opened ${app}` } : null;
   }],
 ];
@@ -150,7 +165,7 @@ function site(s) { return s.replace(/ /g, '') === 'twitter' ? 'x' : s.replace(/ 
 
 let appCache = null;
 /** Installed apps by lowercase name. Only an exact app name counts, so "open my last email" still goes to Claude. */
-function findApp(name) {
+function findApp(name, exact = false) {
   if (!appCache) {
     appCache = new Map();
     for (const dir of ['/Applications', '/System/Applications', '/System/Applications/Utilities', '/Applications/Utilities', path.join(os.homedir(), 'Applications')]) {
@@ -165,10 +180,14 @@ function findApp(name) {
   const q = String(name).toLowerCase().trim().replace(/^the /, '').replace(/ app$/, '');
   if (appCache.has(q)) return appCache.get(q);
   // One letter off for short names, two for long ones; only when exactly one app is that close.
-  if (q.length < 4) return null;
-  const close = [...new Set([...appCache.entries()].filter(([k]) => dist(q, k) <= (q.length >= 7 ? 2 : 1)).map(([, v]) => v))];
+  if (exact || q.length < 4) return null;
+  const plural = (a, b) => a === b + 's' || b === a + 's';
+  const close = [...new Set([...appCache.entries()].filter(([k]) => !plural(q, k) && dist(q, k) <= (q.length >= 7 ? 2 : 1)).map(([, v]) => v))];
   return close.length === 1 ? close[0] : null;
 }
+
+const COMPOUND = /\b(?:and|then|aur|phir)\b.*\b(?:open|play|click|tell|show|read|sort|add|find|get|give|compare|pick|choose|select|put|make|send|write|copy|close|go|scroll|watch|buy|order|filter|save|download|summari[sz]e|check|see|do|karo|chalao|kholo|batao)\b|\bthen\b/;
+const POINTS_AT = /^(?:it|this|that|these|those|them|him|her|here|there|more)$|\b(?:this|that|these|those) (?:one|person|guy|product|song|video|word|name|place|thing|item|error|page|channel|actor)\b/;
 
 /** Returns a plan for text, or null when Claude should handle it. */
 function match(text) {
@@ -176,7 +195,13 @@ function match(text) {
   if (!t || t.split(' ').length > 12) return null;
   for (const [re, make] of RULES) {
     const m = t.match(re);
-    if (m) { const plan = make(m, t); if (plan) return plan; }
+    if (!m) continue;
+    // More than the rule understands: a second request inside the first ("search YouTube for X and play the first
+    // one"), or something only the screen explains ("search Amazon for this").
+    const parts = m.slice(1).filter(Boolean);
+    if (parts.some((x) => COMPOUND.test(x) || POINTS_AT.test(x) && !/^(?:put|move|snap|send|place|keep) /.test(t))) return null;
+    const plan = make(m, t);
+    if (plan) return plan;
   }
   return null;
 }
@@ -213,7 +238,7 @@ function osa(script) {
   return new Promise((res) => execFile('/usr/bin/osascript', ['-e', script], () => res()));
 }
 
-/** Run a plan through the helper. `runStep` comes from mcp.js so instant steps behave exactly like Claude's. */
+/** Run a plan through the helper. `runStep` comes from steps.js so instant steps behave exactly like Claude's. */
 async function run(h, plan, runStep) {
   // Plans that start by switching or opening (open Chrome tab, open youtube, search, volume) don't touch the
   // app in front, so it doesn't matter what that is (even Claude). Others act in the app you're looking at.
@@ -223,12 +248,14 @@ async function run(h, plan, runStep) {
   // Freefall's rule, adopted: ⌘R, ⌘[, ⌘T, ⌘W… mean other things outside a browser (Reply in Mail, Run in Xcode),
   // so these run instantly only when a browser is in front. Otherwise Claude decides.
   if (plan.browser && !BROWSER_APPS.test(front?.app || '')) return false;
-  if (plan.steps) for (const s of plan.steps) await runStep(h, s);
+  if (plan.notBrowser && BROWSER_APPS.test(front?.app || '')) return false;   // "make it full screen": the video, probably
+  let seen = true;
+  if (plan.steps) for (const s of plan.steps) { const r = await runStep(h, s); if (r?.result === 'unverified') seen = false; }
   if (plan.windows) await h.request('windows', plan.windows);
   if (plan.autoscroll) global.__gliderCalls?.autoscroll?.(plan.autoscroll);
-  if (plan.volume) await osa(`set volume output volume ((output volume of (get volume settings)) + ${plan.volume})`);
+  if (plan.volume && !(await global.__gliderVolume?.(plan.volume))) await osa(`set volume output volume ((output volume of (get volume settings)) + ${plan.volume})`);
   if (plan.mute !== undefined) await osa(`set volume output muted ${plan.mute}`);
-  return true;
+  return { seen };
 }
 
 class Instant {
@@ -239,20 +266,27 @@ class Instant {
     const rt = require('./features').routines.match(text);
     if (rt) {
       const t0 = Date.now();
-      for (const s of rt.steps) { await this.runStep(this.h, s); await new Promise((r) => setTimeout(r, 120)); }
+      for (const [i, s] of rt.steps.entries()) {
+        // Half a routine is worse than none: say where it stopped, and let Claude finish it.
+        try { await this.runStep(this.h, s); } catch (e) { return { stuck: `The routine "${rt.name}" stopped at step ${i + 1} of ${rt.steps.length} (${e.message}). Steps before that are done. Finish it: ${JSON.stringify(rt.steps.slice(i))}` }; }
+        await new Promise((r) => setTimeout(r, 120));
+      }
       return { label: `Ran “${rt.name}” (${rt.steps.length} steps)`, ms: Date.now() - t0 };
     }
     const n = normalize(text);
     let plan = AGAIN.test(n) ? this.last : match(text);
     if (!plan && Date.now() - (this.lastAt || 0) < 15000) plan = adjust(this.last, n);
-    const wm = !plan && Date.now() - Math.max(this.windowAt || 0, global.__gliderWindowAt || 0) < 45000 && n.match(WINDOW_FOLLOWUP);
+    const windowsNow = Date.now() - Math.max(this.windowAt || 0, global.__gliderWindowAt || 0) < 45000;
+    if (plan?.afterWindow && !windowsNow) return null;
+    const wm = !plan && windowsNow && n.match(WINDOW_FOLLOWUP);
     if (wm) plan = { windows: { action: 'arrange', layout: wm[1].replace(' ', '-'), limit: 1 }, label: `Moved to the ${wm[1].replace('-', ' ')}` };
     if (!plan) return null;
     const t0 = Date.now();
-    if ((await run(this.h, plan, this.runStep)) === false) return null;
+    const ran = await run(this.h, plan, this.runStep);
+    if (ran === false) return null;
     this.last = plan; this.lastAt = Date.now();
     if (plan.windows) this.windowAt = Date.now();
-    return { label: plan.label, ms: Date.now() - t0 };
+    return { label: ran.seen ? plan.label : `Pressed ${plan.steps.at(-1).combo || plan.steps.at(-1).do}, but nothing changed`, seen: ran.seen, ms: Date.now() - t0 };
   }
   /** Claude moved a window: bare positions said next refer to that window. */
   noteWindowMove() { this.windowAt = Date.now();

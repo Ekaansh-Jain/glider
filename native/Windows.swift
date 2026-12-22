@@ -12,7 +12,16 @@ struct Win {
     let minimized: Bool
 }
 
-var windowRefs: [Win] = []
+/// [wN] numbers stay with their window for as long as it exists, whatever is in front (they used to be positions in
+/// the list, so "w2" meant another window as soon as one came forward).
+var windowIds: [(el: AXUIElement, id: Int)] = []
+var nextWindowId = 1
+var windowRefs: [Int: Win] = [:]
+func windowId(_ el: AXUIElement) -> Int {
+    if let k = windowIds.first(where: { CFEqual($0.el, el) }) { return k.id }
+    let id = nextWindowId; nextWindowId += 1
+    windowIds.append((el, id)); return id
+}
 
 func axBool(_ el: AXUIElement, _ name: String) -> Bool { (axAttr(el, name) as? Bool) ?? false }
 
@@ -38,15 +47,18 @@ func allWindows(apps filter: [String]? = nil) -> [Win] {
 }
 
 func listWindows() -> JSON {
-    windowRefs = allWindows()
+    let all = allWindows()
+    windowIds.removeAll { k in !all.contains { CFEqual($0.el, k.el) } && axString(k.el, kAXRoleAttribute) == nil }
+    windowRefs = [:]
+    for w in all { windowRefs[windowId(w.el)] = w }
     let priv = loadUserPrivacy()
-    let lines = windowRefs.enumerated().map { i, w -> String in
+    let lines = all.enumerated().map { i, w -> String in
         // Same privacy rules as look: private apps and private pages never show their titles.
         let title = isPrivateApp(w.app, priv) || matches(privateTitle, w.title) ? "(title hidden)" : clip(w.title, 60)
-        return "[w\(i + 1)] \(cleanName(w.app.localizedName)) — \"\(title)\"" +
+        return "[w\(windowId(w.el))]\(i == 0 ? " (front)" : "") \(cleanName(w.app.localizedName)) — \"\(title)\"" +
         (w.minimized ? " (minimized)" : " @\(Int(w.frame.minX)),\(Int(w.frame.minY)) \(Int(w.frame.width))×\(Int(w.frame.height))")
     }
-    return ["text": lines.isEmpty ? "No app windows are open." : lines.joined(separator: "\n"), "count": windowRefs.count]
+    return ["text": lines.isEmpty ? "No app windows are open." : lines.joined(separator: "\n"), "count": all.count]
 }
 
 /// Usable area of the main screen (no menu bar, no Dock) in Accessibility coordinates (top-left origin).
@@ -78,8 +90,9 @@ func arrange(_ p: JSON) -> JSON {
     let layout = (p["layout"] as? String ?? "grid").lowercased()
     var wins: [Win]
     if let ids = p["windows"] as? [Int], !ids.isEmpty {
-        wins = ids.compactMap { $0 >= 1 && $0 <= windowRefs.count ? windowRefs[$0 - 1] : nil }
-        if wins.isEmpty { return ["error": "unknown window ids; call windows with action list first"] }
+        if ids.contains(where: { windowRefs[$0] == nil }) { _ = listWindows() }
+        wins = ids.compactMap { windowRefs[$0] }
+        if wins.isEmpty { return ["error": "no window \(ids.map { "w\($0)" }.joined(separator: ", ")) (it was closed?). Open now:\n\(listWindows()["text"] as? String ?? "")"] }
     } else {
         wins = allWindows(apps: p["apps"] as? [String])
         if layout != "restore" { wins = wins.filter { !$0.minimized } }

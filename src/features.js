@@ -79,6 +79,26 @@ const esc = (x) => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const needleRe = (n) => new RegExp(`${/^\w/.test(n) ? '(?<![\\p{L}\\p{N}])' : ''}${esc(n)}${/\w$/.test(n) ? '(?![\\p{L}\\p{N}])' : ''}`, 'iu');
 const firstNumber = (t) => { const m = String(t).replace(/(\d)[\s ](?=\d{3}\b)/g, '$1').match(NUM); return m ? parseFloat(m[0].replace(/,/g, '')) : null; };
 
+/** What the window says, without Glider's own notes around it: the header lists the other running apps ("when Slack
+ *  appears" fired because Slack was opened), the tabs line names other pages, and [n] / @x,y change by themselves. */
+function contents(tree, title = '') {
+  const lines = String(tree || '').split('\n').filter((l) => /^\[\d+\] /.test(l)).map((l) => l.replace(/^\[\d+\] /, '').replace(/ @-?\d+,-?\d+$/, '').replace(/ \((?:focused|selected)\)/g, ''));
+  return [title, ...lines].filter(Boolean).join('\n');
+}
+/** The number that belongs to the words being watched: after them on the same line, else in the next lines. */
+function numberNear(w, text) {
+  if (!w.res.length) return firstNumber(text);
+  const lines = text.split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    const m = w.res.map((re) => lines[i].match(re)).find(Boolean);
+    if (!m) continue;
+    for (const part of [lines[i].slice(m.index + m[0].length), ...lines.slice(i + 1, i + 4), lines[i].slice(0, m.index)]) { const v = firstNumber(part); if (v !== null) return v; }
+  }
+  return null;
+}
+/** Which lines are new, for "it changed: …". */
+const whatsNew = (before, now) => { const old = new Set(String(before || '').split('\n')); return now.split('\n').filter((l) => !old.has(l)).slice(0, 3).map((l) => l.replace(/^\w+(?:\/\w+)? ?(?:value=)?/, '')).join('; '); };
+
 class Watches {
   constructor({ helper, say, onFire, log }) { this.h = helper; this.say = say; this.onFire = onFire; this.log = log; this.list = new Map(); this.n = 0; }
 
@@ -90,6 +110,8 @@ class Watches {
    */
   async add({ app, text = '', until, what = '', minutes, then = '', pin, below, above, repeat = false, said = '' }) {
     if (this.list.size >= 8) throw new Error('already keeping 8 standing orders; cancel one first');
+    // "then: tell the user" is what happens anyway (a card and a chime, at once): no need to go through Claude for it.
+    if (/^(?:tell|notify|alert|inform|ping|let) (?:the user|me)\b/i.test(then) && !/\b(?:and|then)\b/i.test(then)) then = '';
     let pinned = null;
     if (pin) {
       const r = await this.h.request('pin', typeof pin === 'object' ? pin : {});
@@ -101,6 +123,7 @@ class Watches {
     if (['appears', 'disappears'].includes(until) && !String(text).trim()) throw new Error(`until "${until}" needs text to look for`);
     if (until === 'below' && typeof below !== 'number') throw new Error('until "below" needs below: <number>');
     if (until === 'above' && typeof above !== 'number') throw new Error('until "above" needs above: <number>');
+    if ((until === 'below' || until === 'above') && !pinned && !String(text).trim()) throw new Error('which number? Use pin:{"ref":n} on the element that shows it, pin:true if the user is pointing at it, or text: the words right next to it');
     const id = ++this.n;
     const needles = String(text).toLowerCase().split('|').map((x) => x.trim()).filter(Boolean);
     const res = needles.map(needleRe);
@@ -125,6 +148,12 @@ class Watches {
       if (Date.now() > w.ends) { this.drop(id); this.say(`I stopped watching for ${w.what}; it didn't happen in time.`); return; }
       const got = await this.read(w);
       const hidden = got && w.page && got.page !== w.page;   // you switched tab or page: wait until it's back
+      // Chrome and Electron apps freeze what they report while their window is fully covered: what we read is old. Say so
+      // once, instead of looking like we are watching.
+      if (got?.covered && !hidden) {
+        w.coveredSince ??= Date.now();
+        if (!w.told && Date.now() - w.coveredSince > (this.coverMs ?? 15000)) { w.told = true; this.say(`I can't see ${w.app} while its window is fully covered. Leave a corner of it showing and I'll keep watching for ${w.what}.`); }
+      } else if (got) w.coveredSince = undefined;
       const now = got && !hidden ? got.text : null;
       if (hidden) { if (!w.away) { w.away = true; this.log?.(`👁  #${w.id}: its page isn't showing (other tab); waiting until it is`); } }
       else if (now === null) {
@@ -151,10 +180,10 @@ class Watches {
 
   async read(w) {
     try {
-      if (w.pin) { const r = await this.h.request('pin', { action: 'read', id: w.pin }); return r.alive ? { text: String(r.text || '') } : null; }
+      if (w.pin) { const r = await this.h.request('pin', { action: 'read', id: w.pin }); return r.alive ? { text: String(r.text || ''), covered: !!r.out_of_sight } : null; }
       const r = await this.h.request('look', { app: w.app, max: 600, keep_refs: true });
       if (r.error || r.protected || r.private) return null;
-      return { text: String(r.tree || ''), page: String(r.page || '').replace(/#.*$/, '') };
+      return { text: contents(r.tree, w.until === 'below' || w.until === 'above' ? '' : r.window), page: String(r.page || '').replace(/#.*$/, ''), covered: !!r.out_of_sight };
     } catch { return null; }
   }
 
@@ -165,8 +194,8 @@ class Watches {
       case 'appears': return has;
       case 'disappears': if (has) w.seen = true; return w.seen && !has;
       case 'changes': return w.last !== null && text !== w.last;
-      case 'below': { const v = firstNumber(text); return v !== null && v < w.below; }
-      case 'above': { const v = firstNumber(text); return v !== null && v > w.above; }
+      case 'below': { const v = numberNear(w, text); return v !== null && v < w.below; }
+      case 'above': { const v = numberNear(w, text); return v !== null && v > w.above; }
       default: { // settles: stopped changing for 8 s
         const sig = t.replace(/\d+(\.\d+)?\s*(s|ms|%|sec|seconds)\b/g, '');
         if (sig !== w.sig) { w.sig = sig; w.sameSince = Date.now(); return false; }
@@ -176,6 +205,8 @@ class Watches {
   }
 
   detail(w, text) {
+    if (!w.pin && w.until === 'changes') return `new in ${w.app}: ${whatsNew(w.last, text).slice(0, 200) || 'something was removed'}`;
+    if (!w.pin && (w.until === 'below' || w.until === 'above')) return `it is now ${numberNear(w, text)}`;
     if (w.pin || ['below', 'above', 'changes'].includes(w.until)) return `it now says “${text.slice(0, 160)}”`;
     const n = w.needles.find((x, i) => w.res[i].test(text));
     return n ? `“${n}” is showing in ${w.app}` : `${w.app} ${w.until === 'disappears' ? 'no longer shows it' : 'settled'}`;

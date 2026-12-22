@@ -2,7 +2,7 @@
 
 **Talk to Claude Code. Watch it use your Mac.**
 
-Glider gives Claude Code eyes, hands, a voice channel and an on-screen overlay. Say what you want; Claude does it with a visible cursor, answers out loud in one short sentence, shows what it's doing in an island around your notch, and stops the moment you click or hit Esc twice.
+Glider gives Claude Code eyes, hands, a voice channel and an on-screen overlay. Say what you want; Claude does it with a visible cursor, checks that it worked, answers in one short sentence, shows what it's doing in an island around your notch, and stops the moment you click or hit Esc twice.
 
 ```bash
 npm i -g glider-cc
@@ -27,6 +27,8 @@ model calls and no screenshots**, for hours. Claude is only called again when it
 the background so your screen isn't taken over. Anything that sends, posts, buys or deletes still asks first.
 Screenshot-based agents would pay for every look, so they can't watch for hours; Glider's watching costs nothing.
 
+- **Keep a corner of the window showing.** Chrome and Electron apps stop updating what they report while their window
+  is fully covered. Glider tells you when that happens instead of pretending to watch.
 - **Pointing:** "this", "that", "here" mean what is under your pointer.
 - **By voice:** "what are you watching?", "stop watching". The island shows a small 👁 with the count while it waits.
 - **Nothing is stored:** the last value is kept in memory to notice a change, and dropped when the order ends.
@@ -47,16 +49,19 @@ Your clicks during background work are yours: they don't stop the task, and Esc 
 - **Instant commands, no model.** Short, exact requests run locally in about 20 ms with no Claude call: scroll up/down, top/bottom, back/forward, next/previous/new/close/reopen tab, reload, zoom, undo/redo, select all, copy/paste, find, full screen, maximize, side by side, volume, mute, "open Safari" (any installed app), "search YouTube for …" / "google …", and "again". Hinglish works too ("neeche", "agla tab", "youtube pe lofi search karo"). Also "open a chrome tab", "open youtube", "go to github.com", "open gmail in chrome", "open youtube and search for …". Like Freefall, browser keys (⌘R, ⌘[, ⌘T, ⌘W) run instantly only when a browser is in front, because they mean something else in Mail or Xcode. Anything else goes to Claude. `--no-instant` turns this off.
 - **Fast path.** Measured: a spoken "open a new tab in Chrome" goes from end of speech to text in about 1 s and opens the tab 0.25 s later, with no model. Requests that need Claude run in a lean session (about 5.6k tokens a turn instead of 67k: no built-in tools, other MCP servers or skills), and Claude puts its spoken reply inside its action, so Glider answers the moment the steps succeed instead of waiting for another turn (a search in Chrome: 3.9 s → 2.4 s). Coding mode (`--allow …`) keeps the full Claude Code setup.
 - **Smarter instant matching, still no model.** Variations are mapped onto known commands locally: "can you open a fresh tab in chrome please", "pull up YouTube", "take me to github.com", "go down a little", "spotify khol do", and app names misheard by a letter ("open spotfy").
+- **It starts thinking before you finish.** When you pause, Claude starts on what you've said so far, but nothing on your Mac is touched until the sentence is final. If you go on ("… no, the second one"), it starts over with the whole sentence.
+- **It checks before it says done.** Every step reports what it really hit and whether anything changed, and Claude names what should be on screen if it worked. If that isn't there, you don't hear "done".
 - **Steps start while Claude is still writing.** Each step of an action runs the moment Claude has finished writing it, not after the whole plan; the tool call then reuses what already ran. Measured: 3.1 s → 2.7 s for a two-step task, more for longer ones.
 - **Tab groups in one step.** "Group my tabs by topic": Claude reads the tab titles once, then Glider selects and groups each set itself (⌘-click, the group menu in whichever wording Chrome shows, the name). About 12 s for 4 tabs instead of 40+ s of menu-by-menu retries.
 - **Background clicks.** Buttons, menu items, tabs and checkboxes in native apps are pressed directly through Accessibility, so your real pointer stays where it is. Inside web pages and Electron apps Glider uses a real click, because Chrome accepts Accessibility presses there but silently ignores them. `--pointer` uses the real pointer for everything.
 - **Guide mode.** Say "show me how to …" and Glider points at the next control with a numbered label and explains it; say "next" for the following step, or "just do it". `--guide` makes every request work this way (Claude can't click or type).
 - **Notes, only when you ask.** "Remember to sign my Gmail emails as …" saves a note that Claude follows in later sessions. Notes stay in `~/.glider/notes.json` (only you can read it); manage them with `glider note list / add / remove <n> / clear`.
 - **Local Whisper (optional).** `glider whisper-setup` installs whisper.cpp and a 550 MB model; then run Glider with `--stt whisper`: your voice is transcribed on your Mac (about 1.2 s a sentence) and never sent anywhere, and Hindi/Hinglish come out much better. Each sentence is held in a private temp file only until it's transcribed, then deleted. Apple's recognizer stays the default because in real use it handled names, pauses and Hinglish better. With `--stt whisper`, Apple's recognizer still shows your words live on the island while Whisper writes the text Claude gets. With Dictation off, those live words come from Apple's servers: `--private-voice` turns them off so your voice never leaves the Mac.
-- **Voice out.** Replies are one short sentence, read aloud with the best installed voice in your language (Hindi replies in Hindi). Glider doesn't listen while it talks, so it never hears itself. Esc silences it. `--quiet` turns speech off.
+- **Voice out (off by default).** Replies show on screen. `glider speak on` also reads them aloud, one short sentence, with the best installed voice in your language. Glider doesn't listen while it talks, so it never hears itself. Esc silences it.
 - **The island.** Glider lives in your notch (or the top of the screen) and stays out of the way: a small orb and a status mark in the "ears" beside the notch while it works, nothing while it sleeps. Point at the notch to open it: what you said, the current step, background tasks (with cancel), a stop button, a 🔒 count of what the privacy shield kept from Claude, and a gear for settings. Results pop out briefly only if you want them (`glider popups on|off`). It respects "Reduce motion".
 - **Questions, only when it must.** When Glider genuinely can't tell what you meant, a small glass card appears in an empty part of the screen with the likely answers as buttons. Click one or just say it. It never takes focus from your app.
-- **Interrupt anytime.** Talk over it and it stops and continues with your new words, in the same live Claude Code session. Esc Esc stops the task. Click anywhere and it hands control back to you.
+- **Interrupt anytime.** Talk while it works and it adjusts, in the same live Claude Code session; say "stop" and it stops. A long list of steps is cut short when you say something new, so it never makes you wait for the old plan.
+- **Hands-free Shorts.** "Go to the next one when this ends" on YouTube Shorts: Glider watches the video's own progress bar on your Mac (no Claude calls) and moves on each time one ends, until you say stop. Esc Esc stops the task. Click anywhere and it hands control back to you.
 - **Fast eyes.** It reads the accessibility tree (plain text, much faster than an image) instead of screenshots by default; screenshots only when needed.
 - **Batched hands.** One tool call can click, type, press keys and then look again, so it needs fewer round trips to the model.
 - **Overlay.** A ghost cursor, circles, boxes, arrows and labels.
@@ -103,7 +108,7 @@ Then in any Claude Code session: *"look at my screen and click the Deploy button
                        ▲ unix socket (JSON lines)
                        │
  glider CLI ──one live process──▶ claude -p --input-format stream-json --no-session-persistence
-             ◀──stream-json──      └─▶ glider mcp (tools: look, act, point, confirm, …)
+             ◀──stream-json──      └─▶ glider mcp (tools: look, act, point, watch, …)
 ```
 
 ## Permissions
@@ -118,7 +123,7 @@ With **Dictation turned on** (System Settings → Keyboard → Dictation), speec
 
 ### Privacy
 
-- **Glider stores nothing.** No logs, recordings, screenshots or transcripts are written to disk; the only file is the socket in `~/.glider`.
+- **Nothing you say and nothing on your screen is written to disk.** No recordings, screenshots or transcripts. In `~/.glider` there are only your own settings, the notes, words, routines and folders you asked it to keep, and `last-session.log`: at most 300 lines saying what kind of step ran and how long it took, with every word replaced by its length.
 - **Claude Code sessions are not saved by default.** Glider runs Claude Code with `--no-session-persistence`, so what Claude saw on your screen is not kept in `~/.claude/projects`.
 - **Saving is opt-in, and one command deletes it.** Run with `--save-history` if you want Claude Code to keep the sessions. Glider remembers only their ids (no content) in `~/.glider/sessions`, and `glider forget` deletes those sessions for good.
 - If you use `glider mcp` inside your own Claude Code session, that session is saved as usual, like any other Claude Code session.
@@ -168,7 +173,7 @@ python3 -I <glider>/scripts/convert-hf-whisper.py . mel_filters.npz apex-f16.bin
   model calls, nothing saved) and tells you, or does the next step, when it happens.
 - **Routines.** Do something once, then say "remember this as standup". Saying "standup" replays it in a fraction of
   a second with no model. `glider routines` lists them.
-- **It learns.** When you correct how it did something ("no, always in a new window"), it remembers that
+- **It remembers what you ask it to.** Say "always in a new window" or "remember …" and it keeps that
   preference. `glider note` shows what it learned; `glider note remove <n>` forgets one.
 
 ## More background helpers

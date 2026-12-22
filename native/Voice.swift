@@ -97,12 +97,11 @@ final class Listener {
     }
 
     /// Words people pause after mid-sentence ("open the … settings"). After these we wait longer.
+    /// Only words a sentence can't end with: "open this", "undo that", "… please" are finished, and used to cost
+    /// an extra 0.8 s. (ears.js holds the other half-sentences.)
     private static let continuation: Set<String> = [
-        "the", "a", "an", "to", "of", "and", "or", "but", "in", "on", "at", "for", "with", "my", "your", "our", "can",
-        "could", "would", "will", "please", "open", "go", "is", "are", "was", "so", "like", "then", "also", "from",
-        "into", "about", "this", "that", "what", "which", "where", "and then", "um", "uh",
-        "ki", "ke", "ka", "aur", "ko", "se", "mein", "main", "bhi", "ya", "toh", "to", "par", "ek", "jo",
-        "की", "के", "का", "और", "को", "से", "में", "भी", "या", "तो", "पर", "एक", "जो",
+        "the", "a", "an", "of", "and", "or", "but", "with", "my", "your", "our", "and then", "um", "uh", "from", "into",
+        "ki", "ke", "ka", "aur", "ko", "mein", "ya", "ek", "jo", "की", "के", "का", "और", "को", "में", "या", "एक", "जो",
     ]
 
     var status: JSON {

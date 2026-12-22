@@ -9,7 +9,8 @@
   "scripts": {
     "build": "sh scripts/build-native.sh",
     "postinstall": "sh scripts/build-native.sh || echo 'glider: native build skipped (install Xcode Command Line Tools, then run: npm run build)'",
-    "test": "node test/smoke.js"
+    "test": "node test/words.js && node test/watch.js && node test/hands.test.js",
+    "test:sim": "node test/sim/run.js --jobs 8"
   },
   "files": [
     "bin",

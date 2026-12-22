@@ -199,7 +199,7 @@ func bgClick(_ p: JSON, count: Int, reply: @escaping (JSON) -> Void) {
     let pid = app.processIdentifier
     if isProtected(app) { reply(["error": protectedError(cleanName(app.localizedName))]); return }
     var el: AXUIElement? = nil
-    if let r = p["ref"] as? Int, r >= 1, r <= refs.count { el = refs[r - 1] }
+    el = refElement(p)
     guard let pt = refPoint(p) else { reply(["error": "need a valid ref (call look again) or x,y"]); return }
     let method = p["bg_method"] as? String   // for testing one way at a time
     let before = appFingerprint(pid)
@@ -250,7 +250,7 @@ func bgType(_ p: JSON, reply: @escaping (JSON) -> Void) {
     if isProtected(app) { reply(["error": protectedError(cleanName(app.localizedName))]); return }
     let text = p["text"] as? String ?? ""
     var el: AXUIElement? = nil
-    if let r = p["ref"] as? Int, r >= 1, r <= refs.count { el = refs[r - 1] }
+    el = refElement(p)
     if el == nil, let f = axAttr(AXUIElementCreateApplication(app.processIdentifier), kAXFocusedUIElementAttribute), CFGetTypeID(f) == AXUIElementGetTypeID() { el = (f as! AXUIElement) }
     if let e = el, axString(e, kAXRoleAttribute) == "AXSecureTextField" || axString(e, kAXSubroleAttribute) == "AXSecureTextField" {
         reply(["error": "password_field: that is a password field. Glider never types passwords: hand it to the user."]); return
@@ -453,6 +453,32 @@ func pointerInfo() -> JSON {
             "text": elementText(el, limit: 160), "x": Int(f?.midX ?? p.x), "y": Int(f?.midY ?? p.y)]
 }
 
+/// Is this window completely out of sight (covered by other windows, another Space, a full-screen app, minimized)?
+/// Chrome and Electron stop updating what they report to Accessibility then: the page moves on, the text we read
+/// doesn't, so "nothing changed" would be a guess.
+func outOfSight(pid: pid_t, frame: CGRect?) -> Bool {
+    guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return false }
+    var above: [CGRect] = []
+    for w in list {   // front to back
+        guard let d = w[kCGWindowBounds as String] as? NSDictionary, let r = CGRect(dictionaryRepresentation: d), r.width > 40, r.height > 40,
+              (w[kCGWindowAlpha as String] as? Double ?? 1) > 0.95 else { continue }
+        let owner = (w[kCGWindowOwnerPID as String] as? Int).map { pid_t($0) } ?? 0
+        if owner == getpid() { continue }   // Glider's own overlay is see-through
+        let layer = w[kCGWindowLayer as String] as? Int ?? 0
+        if owner == pid && layer == 0 && (frame == nil || (abs(r.minX - frame!.minX) < 4 && abs(r.minY - frame!.minY) < 4 && abs(r.width - frame!.width) < 4)) {
+            let seen = r.intersection(screensBounds())
+            if seen.isNull { return true }
+            for i in 0..<16 { for j in 0..<16 {
+                let p = CGPoint(x: seen.minX + (CGFloat(i) + 0.5) * seen.width / 16, y: seen.minY + (CGFloat(j) + 0.5) * seen.height / 16)
+                if !above.contains(where: { $0.contains(p) }) { return false }
+            } }
+            return true
+        }
+        if layer == 0 { above.append(r) }
+    }
+    return true   // not on screen at all
+}
+
 /// pin {x,y} or {ref} or {} (the pointer) → {id, text, app}; read {id} → {alive, text}; unpin {id}
 func pinRequest(_ p: JSON) -> JSON {
     switch p["action"] as? String ?? "pin" {
@@ -461,15 +487,16 @@ func pinRequest(_ p: JSON) -> JSON {
         var role: CFTypeRef?
         let err = AXUIElementCopyAttributeValue(pin.el, kAXRoleAttribute as CFString, &role)
         if err == .invalidUIElement || kill(pin.pid, 0) != 0 { pinned[id] = nil; return ["alive": false] }
-        return ["alive": true, "text": elementText(pin.el)]
+        let hidden = isChromiumApp(pin.pid) && outOfSight(pid: pin.pid, frame: windowOf(pin.el).flatMap { axFrame($0) })
+        return ["alive": true, "text": elementText(pin.el), "out_of_sight": hidden]
     case "unpin":
         if let id = p["id"] as? Int { pinned[id] = nil } else { pinned = [:] }
         return ["ok": true]
     default:
         var target: (AXUIElement, NSRunningApplication)? = nil
-        if let r = p["ref"] as? Int, r >= 1, r <= refs.count {
-            var pid: pid_t = 0; AXUIElementGetPid(refs[r - 1], &pid)
-            if let a = NSRunningApplication(processIdentifier: pid), !isProtected(a), !isPrivateApp(a) { target = (refs[r - 1], a) }
+        if let known = refElement(p) {
+            var pid: pid_t = 0; AXUIElementGetPid(known, &pid)
+            if let a = NSRunningApplication(processIdentifier: pid), !isProtected(a), !isPrivateApp(a) { target = (known, a) }
         } else {
             let pt = (num(p["x"]).flatMap { x in num(p["y"]).map { CGPoint(x: x, y: $0) } }) ?? pointerLocation()
             target = elementAt(pt)

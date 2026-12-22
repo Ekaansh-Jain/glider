@@ -143,6 +143,31 @@ func axFrame(_ el: AXUIElement) -> CGRect? {
     return CGRect(origin: pt, size: sz)
 }
 
+/// Everything a screen read needs from one element, in ONE call to the app instead of a dozen.
+struct Node {
+    var role = "", sub = "", title = "", desc = "", placeholder = "", value = ""
+    var frame: CGRect? = nil
+    var focused = false, enabled = true, selected = false
+    var children: [AXUIElement] = []
+    var label: String { [title, desc, placeholder].first { !$0.isEmpty } ?? "" }
+}
+private let nodeAttrs = [kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXDescriptionAttribute, "AXPlaceholderValue",
+    kAXValueAttribute, kAXPositionAttribute, kAXSizeAttribute, kAXFocusedAttribute, kAXEnabledAttribute, kAXSelectedAttribute, kAXChildrenAttribute] as CFArray
+func axNode(_ el: AXUIElement) -> Node {
+    var n = Node(), out: CFArray?
+    guard AXUIElementCopyMultipleAttributeValues(el, nodeAttrs, AXCopyMultipleAttributeOptions(rawValue: 0), &out) == .success,
+          let v = out as? [AnyObject], v.count == 12 else { return n }
+    func str(_ i: Int) -> String { (v[i] as? String) ?? (v[i] as? NSNumber)?.stringValue ?? "" }
+    n.role = str(0); n.sub = str(1); n.title = str(2); n.desc = str(3); n.placeholder = str(4); n.value = str(5)
+    if CFGetTypeID(v[6]) == AXValueGetTypeID(), CFGetTypeID(v[7]) == AXValueGetTypeID() {
+        var pt = CGPoint.zero, sz = CGSize.zero
+        if AXValueGetValue(v[6] as! AXValue, .cgPoint, &pt), AXValueGetValue(v[7] as! AXValue, .cgSize, &sz) { n.frame = CGRect(origin: pt, size: sz) }
+    }
+    n.focused = (v[8] as? Bool) ?? false; n.enabled = (v[9] as? Bool) ?? true; n.selected = (v[10] as? Bool) ?? false
+    n.children = (v[11] as? [AXUIElement]) ?? []
+    return n
+}
+
 func axChildren(_ el: AXUIElement) -> [AXUIElement] {
     guard let v = axAttr(el, kAXChildrenAttribute) else { return [] }
     return (v as? [AXUIElement]) ?? []
@@ -159,7 +184,19 @@ let interactiveRoles: Set<String> = [
     "AXIncrementor", "AXTab", "AXSearchField", "AXSwitch", "AXSegmentedControl", "AXCell", "AXRow",
 ]
 
-var refs: [AXUIElement] = []
+/// [n] numbers. They only ever go up, so an old number can never quietly mean a different element, and each one
+/// remembers what it was, so a recycled row or a button that changed is refused instead of clicked.
+struct Ref { let el: AXUIElement; let role: String; let label: String }
+var refTable: [Int: Ref] = [:]
+var nextRef = 1
+func addRef(_ el: AXUIElement, role: String, label: String) -> Int {
+    let n = nextRef; nextRef += 1
+    refTable[n] = Ref(el: el, role: role, label: label)
+    return n
+}
+/// Keep the numbers of the last few reads; forget older ones.
+func trimRefs() { let floor = nextRef - 3000; if refTable.count > 4000 { refTable = refTable.filter { $0.key >= floor } } }
+func refElement(_ params: JSON) -> AXUIElement? { (params["ref"] as? Int).flatMap { refTable[$0]?.el } }
 
 func screensBounds() -> CGRect {
     // AX uses global top-left coordinates anchored at the primary display.
@@ -202,7 +239,10 @@ func look(params: JSON) -> JSON {
     let maxEl = params["max"] as? Int ?? 250
     var target = NSWorkspace.shared.frontmostApplication
     if inBackground() { target = bgApp() }
-    if let n = params["app"] as? String, let a = findApp(n) { target = a }
+    if let n = params["app"] as? String {
+        guard let a = findApp(n) else { return ["error": "\(n) is not running (running: \(regularApps().map { cleanName($0.localizedName) }.joined(separator: ", ")))"] }
+        target = a
+    }
     guard let app = target else { return ["error": "no frontmost app"] }
     if isProtected(app) {
         let others = regularApps().filter { !isProtected($0) }.map { cleanName($0.localizedName) }.filter { !$0.isEmpty }
@@ -257,28 +297,27 @@ func look(params: JSON) -> JSON {
         if matches(privateTitle, windowTitle) { privateWindowTitle = windowTitle; windowTitle = "private page (title hidden)"; hiddenCount += 1 }
     }
 
+    // Read the whole window first, in reading order, then decide what to show. (It used to stop at `max` elements,
+    // counted from the outside in: with a few tabs open, Claude got the toolbar and none of the page, unannounced.)
+    struct Item { let el: AXUIElement; let role: String; let label: String; let text: String; let frame: CGRect; let web: Bool; let tab: Bool; let current: Bool; let address: Bool }
     let bounds = screensBounds()
-    var found: [AXUIElement] = []
-    var foundFrames: [CGRect] = []   // becomes the [n] refs, unless keep_refs (a background read)
-    var lines: [String] = []
-    var queue: [(AXUIElement, Int)] = [(root, 0)]
-    var visited = 0
+    var items: [Item] = []
+    var hiddenNotes: [String] = []
+    var stack: [(AXUIElement, Int, Bool, String)] = [(root, 0, false, "")]   // element, depth, inside a web page, label of the control it sits in
+    var visited = 0, pageBelow = false, hasWeb = false
+    let started = Date()
     var seen: [CFHashCode: [AXUIElement]] = [:]
-    while !queue.isEmpty && lines.count < maxEl && visited < 5000 {
-        let (el, depth) = queue.removeFirst()
+    while let (el, depth, inWeb, parentLabel) = stack.popLast() {
+        if visited >= 6000 || Date().timeIntervalSince(started) > 1.2 { break }
         let hash = CFHash(el)
         if let same = seen[hash], same.contains(where: { CFEqual($0, el) }) { continue }
         seen[hash, default: []].append(el)
         visited += 1
-        let role = axString(el, kAXRoleAttribute) ?? ""
-        let sub = axString(el, kAXSubroleAttribute) ?? ""
-        let title = axString(el, kAXTitleAttribute) ?? ""
-        let desc = axString(el, kAXDescriptionAttribute) ?? ""
-        var value = (role == "AXTextArea" || role == "AXTextField" || role == "AXStaticText" || role == "AXCheckBox" || role == "AXSlider")
-            ? (axString(el, kAXValueAttribute) ?? "") : ""
-        let placeholder = axString(el, "AXPlaceholderValue") ?? ""
-        var label = [title, desc, placeholder].first { !$0.isEmpty } ?? ""
-        let frame = axFrame(el)
+        let n = axNode(el)
+        let role = n.role, sub = n.sub
+        var value = ["AXTextArea", "AXTextField", "AXStaticText", "AXCheckBox", "AXSlider", "AXComboBox", "AXPopUpButton", "AXRadioButton", "AXSwitch"].contains(role) ? n.value : ""
+        var label = n.label
+        let frame = n.frame
         let visible = frame.map { $0.width > 1 && $0.height > 1 && bounds.intersects($0) } ?? false
         // Browser tabs and windows of private sites (a Gmail subject, a WhatsApp chat name) give content away.
         if ((sub == "AXTabButton" || role == "AXRadioButton" || role == "AXWindow") && matches(privateTitle, label))
@@ -286,38 +325,65 @@ func look(params: JSON) -> JSON {
             label = "private tab (title hidden)"; hiddenCount += 1
         }
         // Private web pages (chats, mail, banking, account pages): one line, nothing inside is read.
-        if role == "AXWebArea", let url = webAreaURL(el), isPrivateURL(url, privacy) {
-            let host = URLComponents(string: url)?.host ?? "this page"
-            lines.append("[web page \(host) is private: its contents are hidden. You can still navigate away or open another page.]")
-            if let f = frame { redactRects.append(f) }
-            hiddenCount += 1
-            continue
+        if role == "AXWebArea" {
+            hasWeb = true
+            if let url = webAreaURL(el), isPrivateURL(url, privacy) {
+                let host = URLComponents(string: url)?.host ?? "this page"
+                hiddenNotes.append("[web page \(host) is private: its contents are hidden. You can still navigate away or open another page.]")
+                if let f = frame { redactRects.append(f) }
+                hiddenCount += 1
+                continue
+            }
+            if let f = frame, let w = axFrame(root), f.maxY > w.maxY + 40 { pageBelow = true }
         }
         // Secret fields by type and label: password, PIN, OTP, CVV, card/account number, IFSC…
         let secret = role == "AXSecureTextField" || sub == "AXSecureTextField"
-            || ((role == "AXTextField" || role == "AXTextArea" || role == "AXComboBox") && [title, desc, placeholder].contains { matches(sensitiveLabel, $0) })
+            || ((role == "AXTextField" || role == "AXTextArea" || role == "AXComboBox") && [n.title, n.desc, n.placeholder].contains { matches(sensitiveLabel, $0) })
         if secret {
             if let f = frame, visible { redactRects.append(f) }
             if !value.isEmpty { value = "[hidden]"; hiddenCount += 1 }
         }
 
+        let web = inWeb || role == "AXWebArea"
         let interesting = interactiveRoles.contains(role) || !label.isEmpty || (role == "AXStaticText" && !value.isEmpty)
-            || role == "AXHeading" || role == "AXImage" && !desc.isEmpty
-        if visible && interesting && el != root, let f = frame {
-            found.append(el); foundFrames.append(f)
-            var line = "[\(found.count)] \(role.replacingOccurrences(of: "AX", with: ""))"
+            || role == "AXHeading" || role == "AXImage" && !n.desc.isEmpty
+        // A link's own text and icon repeat the link: one line is enough.
+        let echo = !parentLabel.isEmpty && (role == "AXStaticText" || role == "AXImage") && parentLabel.contains(value.isEmpty ? label : value)
+        if visible && interesting && !echo && el != root && role != "AXWebArea", let f = frame {
+            var line = role.replacingOccurrences(of: "AX", with: "")
             if !sub.isEmpty && sub != "AXUnknown" { line += "/\(sub.replacingOccurrences(of: "AX", with: ""))" }
             if !label.isEmpty { line += " \"\(clip(label, 80))\"" }
-            if !value.isEmpty && value != label { line += " value=\"\(clip(value, 120))\"" }
-            if (axAttr(el, kAXFocusedAttribute) as? Bool) == true { line += " (focused)" }
-            if (axAttr(el, kAXEnabledAttribute) as? Bool) == false { line += " (disabled)" }
+            if !value.isEmpty && value != label { line += " value=\"\(clip(value, 160))\"" }
+            if n.focused { line += " (focused)" }
+            if n.selected { line += " (selected)" }
+            if !n.enabled { line += " (disabled)" }
             line += " @\(Int(f.midX)),\(Int(f.midY))"
-            lines.append(line)
+            let tab = !web && sub == "AXTabButton"
+            items.append(Item(el: el, role: role, label: label, text: line, frame: f, web: web, tab: tab,
+                              current: tab && (n.selected || n.value == "1"), address: !web && role == "AXTextField" && label.lowercased().contains("address")))
         }
-        if depth < 40 && (visible || frame == nil || el == root) {
-            for c in axChildren(el) { queue.append((c, depth + 1)) }
+        if depth < 60 && (visible || frame == nil || el == root) && !(sub == "AXTabButton") {
+            let inside = (interactiveRoles.contains(role) || role == "AXHeading") && !label.isEmpty ? label : parentLabel
+            for c in n.children.reversed() { stack.append((c, depth + 1, web, inside)) }
         }
     }
+    // Page content first; the browser's own tabs and buttons go in three short lines at the end.
+    let keep = params["keep_refs"] as? Bool == true   // a watch checking a window: don't hand out numbers
+    let ui = hasWeb ? items.filter { !$0.web } : [], body = hasWeb ? items.filter { $0.web } : items
+    let shown = body.prefix(maxEl), cutCount = body.count - shown.count
+    var foundFrames: [CGRect] = [], position = 0
+    func num(_ i: Item) -> Int { foundFrames.append(i.frame); position += 1; return keep ? position : addRef(i.el, role: i.role, label: i.label) }
+    var lines = hiddenNotes + shown.map { "[\(num($0))] \($0.text)" }
+    if cutCount > 0 { lines.append("(+\(cutCount) more on screen, NOT listed here: look with max:\(body.count + 20), or act by label)") }
+    if pageBelow { lines.append("(The page continues below: scroll to see more.)") }
+    if hasWeb {
+        for a in ui.filter({ $0.address }).prefix(1) { lines.append("Browser: [\(num(a))] \(a.text)") }
+        let tabs = ui.filter { $0.tab }
+        if !tabs.isEmpty { lines.append("Tabs: " + tabs.prefix(40).map { "[\(num($0))] \(clip($0.label, 40))\($0.current ? " (current)" : "")" }.joined(separator: " · ") + (tabs.count > 40 ? " · +\(tabs.count - 40) more" : "")) }
+        let bar = ui.filter { !$0.tab && !$0.address && !$0.label.isEmpty && interactiveRoles.contains($0.role) && $0.label != "Close" }
+        if !bar.isEmpty { lines.append("Browser buttons: " + bar.prefix(24).map { "[\(num($0))] \(clip($0.label, 30))" }.joined(separator: " · ")) }
+    }
+    if !keep { trimRefs() }
 
     let others = regularApps().map { cleanName($0.localizedName) }.filter { !$0.isEmpty && $0 != cleanName(app.localizedName) }
     var header = "App: \(cleanName(app.localizedName))"
@@ -326,7 +392,7 @@ func look(params: JSON) -> JSON {
     }
     if !windowTitle.isEmpty { header += " | Window: \(windowTitle)" }
     header += "\nOther running apps: \(others.joined(separator: ", "))"
-    header += "\nScreen: \(Int(bounds.width))x\(Int(bounds.height)) points. Coordinates are screen points; [n] refs belong to read #\(params["keep_refs"] as? Bool == true ? lookSeq : lookSeq + 1) and are valid until the next look."
+    header += "\nScreen: \(Int(bounds.width))x\(Int(bounds.height)) points. Listed in reading order. [n] numbers are never reused."
     if let fe = axAttr(axApp, kAXFocusedUIElementAttribute), CFGetTypeID(fe) == AXUIElementGetTypeID() {
         let f = fe as! AXUIElement
         let role = (axString(f, kAXRoleAttribute) ?? "?").replacingOccurrences(of: "AX", with: "")
@@ -338,75 +404,144 @@ func look(params: JSON) -> JSON {
     if hiddenCount > 0 { header += "\nPrivacy: \(hiddenCount) private item(s) hidden from you on purpose; do not try to reveal them." }
     let hc = hiddenCount
     DispatchQueue.main.async { island.model.hidden = hc }
-    if lines.isEmpty { header += "\n(No accessibility elements found: this app may not expose them. Use image:true.)" }
-    // A background read (a watch checking a window) must not replace the refs Claude is acting on.
-    if params["keep_refs"] as? Bool != true { refs = found; lookSeq += 1 }
+    if items.isEmpty && hiddenNotes.isEmpty { header += "\n(No accessibility elements found: this app may not expose them. Use image:true.)" }
+    // A browser whose page gave nothing: say so, or Claude takes the toolbar for the whole screen.
+    let isBrowser = chromiumBrowsers.contains(app.bundleIdentifier ?? "") || app.bundleIdentifier == "com.apple.Safari" || app.bundleIdentifier == "org.mozilla.firefox"
+    let pageMissing = isBrowser && hiddenNotes.isEmpty && !items.contains { $0.web }
+    if pageMissing { header += "\n(The web page itself could not be read yet: it is still loading or blank. What follows is only the browser's own buttons.)" }
     lastLookFrames = foundFrames
     lastLookWindow = axFrame(root)
     // Which page this is (for standing orders: a watched page that is no longer the one showing is "out of
     // sight", not "changed"). Not sent to Claude.
     let page = firstWebArea(root, depth: 0).flatMap { axAttr($0, "AXURL") }.map { ($0 as? URL)?.absoluteString ?? String(describing: $0) } ?? ""
-    return ["tree": header + "\n" + lines.joined(separator: "\n"), "count": lines.count, "app": app.localizedName ?? "", "hidden": hiddenCount, "page": page, "window": windowTitle]
+    return ["tree": header + "\n" + lines.joined(separator: "\n"), "count": items.count + hiddenNotes.count, "app": app.localizedName ?? "", "hidden": hiddenCount, "page": page, "window": windowTitle, "page_missing": pageMissing,
+            "out_of_sight": keep && isChromiumApp(app.processIdentifier) && outOfSight(pid: app.processIdentifier, frame: axFrame(root))]
 }
 
 // Find an element in the frontmost app's focused window by its visible label, so a plan can be sent
 // in one go without first reading refs. Exact matches beat partial ones; controls beat plain text.
-func findByLabel(_ label: String, role: String?) -> (AXUIElement, CGRect, [CGRect])? {
-    guard let app = inBackground() ? bgApp() : NSWorkspace.shared.frontmostApplication else { return nil }
+struct Hit { let el: AXUIElement; let frame: CGRect; let role: String; let name: String; let score: Int; let near: String; let url: String }
+/// The best matches for a label, best first (more than one only when they are equally good and really different).
+func findByLabel(_ label: String, role: String?) -> [Hit] {
+    guard let app = inBackground() ? bgApp() : NSWorkspace.shared.frontmostApplication else { return [] }
     let axApp = AXUIElementCreateApplication(app.processIdentifier)
     AXUIElementSetMessagingTimeout(axApp, 0.5)
     var root: AXUIElement = axApp
     if let w = axAttr(axApp, kAXFocusedWindowAttribute), CFGetTypeID(w) == AXUIElementGetTypeID() { root = w as! AXUIElement }
     let q = label.lowercased().trimmingCharacters(in: .whitespaces)
-    let wantRole = role.map { $0.hasPrefix("AX") ? $0 : "AX" + $0 }
+    if q.isEmpty { return [] }
+    let wantRole = role.map { ($0.hasPrefix("AX") ? $0 : "AX" + $0).components(separatedBy: "/")[0] }
     let bounds = screensBounds()
-    var best: (AXUIElement, CGRect, Int)? = nil
-    var ties: [CGRect] = []
-    var queue: [AXUIElement] = [root]
+    var hits: [Hit] = [], best = 0, near = ""
+    // In private apps and pages a label the user named can still be clicked, but nothing read there is returned.
+    let privacy = loadUserPrivacy(), appPrivate = isPrivateApp(app, privacy)
+    var stack: [(AXUIElement, Bool)] = [(root, appPrivate)]
     var visited = 0
-    while !queue.isEmpty && visited < 4000 {
-        let el = queue.removeFirst()
+    while let (el, inherited) = stack.popLast(), visited < 6000 {
         visited += 1
-        let r = axString(el, kAXRoleAttribute) ?? ""
-        let texts = [axString(el, kAXTitleAttribute), axString(el, kAXDescriptionAttribute),
-                     axString(el, "AXPlaceholderValue"), r == "AXStaticText" ? axString(el, kAXValueAttribute) : nil]
-            .compactMap { $0?.lowercased().trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
-        if let f = axFrame(el), f.width > 1, f.height > 1, bounds.intersects(f), wantRole == nil || r == wantRole {
+        let n = axNode(el)
+        let priv = inherited || (n.role == "AXWebArea" && (webAreaURL(el).map { isPrivateURL($0, privacy) } ?? false))
+        let texts = [n.title, n.desc, n.placeholder, n.role == "AXStaticText" ? n.value : ""].filter { !$0.isEmpty }
+        let lower = texts.map { $0.lowercased().trimmingCharacters(in: .whitespaces) }
+        if let f = n.frame, f.width > 1, f.height > 1, bounds.intersects(f), wantRole == nil || n.role == wantRole {
             var score = 0
-            if texts.contains(q) { score = 3 } else if texts.contains(where: { $0.contains(q) }) { score = 1 }
-            if score > 0 && interactiveRoles.contains(r) { score += 2 }
-            if score > 0 && (best == nil || score > best!.2) { best = (el, f, score); ties = [f] }
-            else if score > 0, let b = best, score == b.2, !ties.contains(where: { abs($0.midX - f.midX) < 4 && abs($0.midY - f.midY) < 4 }) { ties.append(f) }
+            if lower.contains(q) { score = 3 } else if lower.contains(where: { $0.contains(q) }) { score = 1 }
+            if score > 0 && interactiveRoles.contains(n.role) { score += 2 }
+            if score > 0 && score >= best {
+                if score > best { hits = []; best = score }
+                let url = n.role == "AXLink" ? (axAttr(el, "AXURL").map { String(describing: $0) } ?? "") : ""
+                // The same spot twice, or a picture and a title that open the same page, are one thing.
+                let dup = hits.contains { (abs($0.frame.midX - f.midX) < 4 && abs($0.frame.midY - f.midY) < 4) || (!url.isEmpty && $0.url == url) }
+                if !dup { hits.append(Hit(el: el, frame: f, role: n.role, name: priv ? "" : texts.first ?? "", score: score, near: priv ? "" : near, url: url)) }
+            }
         }
-        queue.append(contentsOf: axChildren(el))
+        if n.role == "AXHeading" || n.role == "AXLink" || n.role == "AXRow", let t = texts.first, t.count > 3, !lower.contains(q), !priv { near = t }
+        for c in n.children.reversed() { stack.append((c, priv)) }
     }
-    return best.map { ($0.0, $0.1, ties) }
+    return hits
 }
 
 /// Is a [n] ref still good to act on? Checked right before every click or press (like DeskDive / cua-driver):
 /// a ref from an older read, an element that no longer exists, a disabled one or one off screen is refused with a
 /// typed reason, so Claude looks again instead of clicking the wrong thing.
-var lookSeq = 0
+var approvedAt: Date? = nil
+var cancelConfirm: (() -> Void)? = nil
 func refProblem(_ params: JSON) -> String? {
     guard let r = params["ref"] as? Int else { return nil }
-    guard r >= 1 && r <= refs.count else { return "stale_ref: [\(r)] is not in the latest screen read (#\(lookSeq)). Look again." }
-    let el = refs[r - 1]
+    guard let known = refTable[r] else { return "stale_ref: [\(r)] is from an old screen read. Look again." }
+    let el = known.el
     var role: CFTypeRef?
     let err = AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &role)
-    if err == .invalidUIElement || err == .cannotComplete && role == nil { return "stale_ref: [\(r)] is gone (the screen changed since read #\(lookSeq)). Look again." }
-    if let en = axAttr(el, kAXEnabledAttribute) as? Bool, en == false { return "disabled: [\(r)] is greyed out right now. Something else must happen first (fill a field, wait for loading)." }
-    if let f = axFrame(el), f.width < 1 || f.height < 1 || !screensBounds().intersects(f) { return "not_visible: [\(r)] is off screen. Scroll to it or look again." }
+    if err == .invalidUIElement || err == .cannotComplete && role == nil { return "stale_ref: [\(r)] is gone (the screen changed). Look again." }
+    // Lists recycle their rows: the same element can now show something else.
+    let now = axNode(el)
+    if !known.label.isEmpty, !textRoles.contains(known.role), !now.label.isEmpty, now.label != known.label, !known.label.hasPrefix("private ") {
+        return "stale_ref: [\(r)] was \"\(clip(known.label, 50))\" and is now \"\(clip(now.label, 50))\". Look again."
+    }
+    // An element of an app that isn't in front: a click at its place would land on whatever covers it.
+    var owner: pid_t = 0; AXUIElementGetPid(el, &owner)
+    if !inBackground(), let front = NSWorkspace.shared.frontmostApplication, owner != 0, owner != front.processIdentifier {
+        return "not_in_front: [\(r)] is in \(cleanName(NSRunningApplication(processIdentifier: owner)?.localizedName)), but \(cleanName(front.localizedName)) is in front. Set where to that window (w…) first, or to background if the user asked for that."
+    }
+    if !now.enabled { return "disabled: [\(r)] is greyed out right now. Something else must happen first (fill a field, wait for loading)." }
+    if let f = now.frame, f.width < 1 || f.height < 1 || !screensBounds().intersects(f) { return "not_visible: [\(r)] is off screen. Scroll to it or look again." }
     return nil
 }
 
 func refPoint(_ params: JSON) -> CGPoint? {
-    if let r = params["ref"] as? Int {
-        guard r >= 1 && r <= refs.count, let f = axFrame(refs[r - 1]) else { return nil }
+    if params["ref"] is Int {
+        guard let el = refElement(params), let f = axFrame(el) else { return nil }
         return CGPoint(x: f.midX, y: f.midY)
     }
     if let x = params["x"] as? Double, let y = params["y"] as? Double { return CGPoint(x: x, y: y) }
     if let x = params["x"] as? Int, let y = params["y"] as? Int { return CGPoint(x: x, y: y) }
     return nil
+}
+
+/// What a click, key or typing changed, if anything: the window, what has focus, and the text on the page.
+/// Clock-like text (a playing video) is left out so it doesn't look like a result.
+func deepFingerprint(_ pid: pid_t, _ target: AXUIElement?) -> String {
+    var h = Hasher()
+    h.combine(NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0)
+    h.combine(appFingerprint(pid))
+    if let t = target { let n = axNode(t); h.combine(n.label); h.combine(n.value); h.combine(n.selected); h.combine(axString(t, kAXExpandedAttribute) ?? "") }
+    let ax = AXUIElementCreateApplication(pid)
+    if let w = axAttr(ax, kAXFocusedWindowAttribute), CFGetTypeID(w) == AXUIElementGetTypeID() {
+        let win = w as! AXUIElement
+        var stack: [AXUIElement] = [firstWebArea(win, depth: 0) ?? win], visited = 0
+        let t0 = Date()
+        while let el = stack.popLast(), visited < 1200, Date().timeIntervalSince(t0) < 0.12 {
+            visited += 1
+            let n = axNode(el)
+            if let f = n.frame, !screensBounds().intersects(f), n.role != "AXWebArea" { continue }
+            let text = n.value.isEmpty ? n.label : n.value
+            if text.range(of: #"^[\d:\s/.%-]*:\d\d"#, options: .regularExpression) == nil { h.combine(n.role); h.combine(String(text.prefix(200))); h.combine(n.selected); h.combine(n.enabled) }
+            stack.append(contentsOf: n.children)
+        }
+    }
+    return String(h.finalize())
+}
+
+/// Where typed text would go.
+func focusInfo() -> JSON {
+    guard let app = inBackground() ? bgApp() : NSWorkspace.shared.frontmostApplication else { return ["none": true] }
+    let ax = AXUIElementCreateApplication(app.processIdentifier)
+    var r: JSON = ["app": cleanName(app.localizedName)]
+    if let w = axAttr(ax, kAXFocusedWindowAttribute), CFGetTypeID(w) == AXUIElementGetTypeID() {
+        let t = axString(w as! AXUIElement, kAXTitleAttribute) ?? ""
+        r["window"] = matches(privateTitle, t) ? "(title hidden)" : clip(t, 60)
+    }
+    guard let f = axAttr(ax, kAXFocusedUIElementAttribute), CFGetTypeID(f) == AXUIElementGetTypeID() else { r["none"] = true; return r }
+    let el = f as! AXUIElement, n = axNode(el)
+    var settable: DarwinBoolean = false
+    AXUIElementIsAttributeSettable(el, kAXValueAttribute as CFString, &settable)
+    let privacy = loadUserPrivacy()
+    let window = axAttr(ax, kAXFocusedWindowAttribute).flatMap { CFGetTypeID($0) == AXUIElementGetTypeID() ? ($0 as! AXUIElement) : nil }
+    let hidden = isPrivateApp(app, privacy) || (window.flatMap { firstWebArea($0, depth: 0) }.flatMap(webAreaURL).map { isPrivateURL($0, privacy) } ?? false)
+    if hidden { r["window"] = "(title hidden)" }
+    r["role"] = n.role; r["label"] = hidden ? "" : clip(n.label, 60)
+    r["editable"] = textRoles.contains(n.role) || (settable.boolValue && !["AXCheckBox", "AXRadioButton", "AXSlider", "AXScrollBar"].contains(n.role))
+    return r
 }
 
 // MARK: - Protected apps: Glider never operates these, whatever the agent asks
@@ -1523,25 +1658,25 @@ func handle(_ fd: Int32, _ msg: JSON) {
         let dr = (p["debug_rect"] as? [Double]).flatMap { $0.count == 4 ? CGRect(x: $0[0], y: $0[1], width: $0[2], height: $0[3]) : nil }
         screenshot(islandOnly: p["island_only"] as? Bool == true, debugRect: dr, done: reply)
 
-    case "click", "double_click", "right_click":
+    case "click", "double_click", "triple_click", "right_click":
         if inBackground() {
             if let e = refProblem(p) { reply(["error": e]); return }
             // Clicking into a text field in the background just focuses it; typing then sets its value.
-            if method == "click", let r = p["ref"] as? Int, r >= 1, r <= refs.count, textRoles.contains(axString(refs[r - 1], kAXRoleAttribute) ?? ""),
-               AXUIElementSetAttributeValue(refs[r - 1], kAXFocusedAttribute as CFString, kCFBooleanTrue) == .success {
+            if method == "click", let el = refElement(p), textRoles.contains(axString(el, kAXRoleAttribute) ?? ""),
+               AXUIElementSetAttributeValue(el, kAXFocusedAttribute as CFString, kCFBooleanTrue) == .success {
                 reply(["ok": true, "background": "accessibility"]); return
             }
             if method == "right_click", let app = bgApp(), let pt = refPoint(p) {
                 borrowFocus(app, action: { clickAt(pt, button: "right", count: 1) }) { ok in reply(ok ? ["ok": true, "background": "borrowed"] : ["error": "could not bring the app forward"]) }
                 return
             }
-            bgClick(p, count: method == "double_click" ? 2 : 1, reply: reply); return
+            bgClick(p, count: method == "double_click" ? 2 : method == "triple_click" ? 3 : 1, reply: reply); return
         }
         if let e = focusError() { reply(["error": e]); return }
         if let e = refProblem(p) { reply(["error": e]); return }
         guard let pt = refPoint(p) else { reply(["error": "need a valid ref (call look again, refs go stale) or x,y"]); return }
         let button = method == "right_click" ? "right" : (p["button"] as? String ?? "left")
-        let count = method == "double_click" ? 2 : (p["count"] as? Int ?? 1)
+        let count = method == "double_click" ? 2 : method == "triple_click" ? 3 : (p["count"] as? Int ?? 1)
         overlay.moveCursor(pt, duration: anim)
         if let e = hitError(pt) { reply(["error": e]); return }
         DispatchQueue.main.asyncAfter(deadline: .now() + anim) {
@@ -1587,13 +1722,13 @@ func handle(_ fd: Int32, _ msg: JSON) {
         let timeout = num(p["timeout"]) ?? 3
         let start = Date()
         func attempt() {
-            if let (el, f, ties) = findByLabel(label, role: p["role"] as? String) {
-                if ties.count > 1 {
-                    let spots = ties.prefix(6).map { "@\(Int($0.midX)),\(Int($0.midY))" }.joined(separator: " ")
-                    reply(["error": "\(ties.count) elements match \"\(label)\" (\(spots)), so nothing was clicked. Use look and pick the right [ref], or give x,y."]); return
-                }
-                refs.append(el)   // so a background press can use it without a look
-                reply(["x": Double(f.midX), "y": Double(f.midY), "ref": refs.count, "role": axString(el, kAXRoleAttribute) ?? ""]); return
+            let hits = findByLabel(label, role: p["role"] as? String)
+            if hits.count > 1 {
+                let spots = hits.prefix(6).map { h in "[\(addRef(h.el, role: h.role, label: h.name))] \(h.role.replacingOccurrences(of: "AX", with: "")) \"\(clip(h.name, 40))\"\(h.near.isEmpty ? "" : " after \"\(clip(h.near, 40))\"")" }.joined(separator: "; ")
+                reply(["error": "\(hits.count) things match \"\(label)\": \(spots). Nothing was clicked: use the right [ref]."]); return
+            }
+            if let h = hits.first {
+                reply(["x": Double(h.frame.midX), "y": Double(h.frame.midY), "ref": addRef(h.el, role: h.role, label: h.name), "role": h.role, "name": h.name, "exact": h.score >= 3]); return
             }
             if Date().timeIntervalSince(start) > timeout { reply(["error": "no element labelled \"\(label)\" in \(expectedName.isEmpty ? "the front app" : expectedName) (waited \(Int(timeout))s)"]); return }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { attempt() }
@@ -1602,8 +1737,7 @@ func handle(_ fd: Int32, _ msg: JSON) {
 
     case "press":
         if let e = refProblem(p) { reply(["error": e]); return }
-        guard let r = p["ref"] as? Int, r >= 1, r <= refs.count else { reply(["error": "need a valid ref"]); return }
-        let el = refs[r - 1]
+        guard let el = refElement(p) else { reply(["error": "need a valid ref"]); return }
         var pid: pid_t = 0
         AXUIElementGetPid(el, &pid)
         // Chrome/Electron accept AXPress on web content but silently ignore it, so background presses are
@@ -1694,7 +1828,7 @@ func handle(_ fd: Int32, _ msg: JSON) {
     case "mark":
         guard let pt = refPoint(p) else { reply(["error": "need ref or x,y"]); return }
         var rect: CGRect? = nil
-        if let r = p["ref"] as? Int, r >= 1, r <= refs.count { rect = axFrame(refs[r - 1]) }
+        if let el = refElement(p) { rect = axFrame(el) }
         if let w = num(p["w"]), let h = num(p["h"]) { rect = CGRect(x: pt.x - w / 2, y: pt.y - h / 2, width: w, height: h) }
         overlay.mark(kind: p["kind"] as? String ?? "circle", at: pt, rect: rect, text: p["text"] as? String, ttl: num(p["ttl"]) ?? 10)
         reply(["ok": true])
@@ -1749,6 +1883,10 @@ func handle(_ fd: Int32, _ msg: JSON) {
         dictate(p["text"] as? String ?? "", send: p["send"] as? Bool == true, done: reply)
 
     case "fingerprint":   // a cheap summary of the front app's state, to tell whether an action changed anything
+        if p["deep"] as? Bool == true {
+            guard let a = inBackground() ? bgApp() : NSWorkspace.shared.frontmostApplication else { reply(["fp": ""]); return }
+            reply(["fp": deepFingerprint(a.processIdentifier, refElement(p))]); return
+        }
         if inBackground(), let b = bgApp() { reply(["fp": appFingerprint(b.processIdentifier)]); return }
         let fp = NSWorkspace.shared.frontmostApplication.map { a -> String in
             let ax = AXUIElementCreateApplication(a.processIdentifier)
@@ -1756,6 +1894,11 @@ func handle(_ fd: Int32, _ msg: JSON) {
         } ?? ""
         reply(["fp": fp])
 
+    case "focus_info": reply(focusInfo())   // which field typed text would go to
+    case "describe":     // what a [n] is, before acting on it
+        if let e = refProblem(p) { reply(["error": e]); return }
+        guard let r = p["ref"] as? Int, let k = refTable[r] else { reply(["error": "need a valid ref"]); return }
+        reply(["role": k.role, "name": clip(k.label, 60)])
     case "card_frame":   // for UI checks: where the question card is (AppKit coordinates)
         reply(card.frameJSON())
 
@@ -1801,6 +1944,12 @@ func handle(_ fd: Int32, _ msg: JSON) {
         speaker.stop()
         reply(["ok": true])
 
+    case "cancel_confirm":   // you said "stop" during the countdown
+        cancelConfirm?(); reply(["ok": true])
+    case "approved":         // was the action about to happen just approved? One approval covers one action.
+        let ok = approvedAt.map { Date().timeIntervalSince($0) < 45 } ?? false
+        if p["consume"] as? Bool == true { approvedAt = nil }
+        reply(["ok_to_go": ok])
     case "confirm":
         // Pause before irreversible actions: the user has `seconds` to press Esc.
         let what = p["message"] as? String ?? "continue"
@@ -1808,11 +1957,14 @@ func handle(_ fd: Int32, _ msg: JSON) {
         var cancelled = false
         var finished = false
         escWaiters.append { cancelled = true }
+        cancelConfirm = { cancelled = true }
         island.model.countdownTotal = left
         func tick() {
             if finished { return }
             if cancelled || left <= 0 {
                 finished = true
+                cancelConfirm = nil
+                approvedAt = cancelled ? nil : Date()
                 if cancelled { island.model.set(.stopped, text: "Cancelled: \(what)") }
                 else { island.model.set(.working, text: what) }
                 reply(["approved": !cancelled])
